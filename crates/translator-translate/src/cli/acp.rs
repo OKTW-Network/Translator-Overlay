@@ -10,8 +10,8 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, Error, UntypedMessage, is_connection_terminated, is_incoming_transport_closed, on_receive_notification,
-    on_receive_request,
+    Agent, ByteStreams, Client, ConnectTo, Error, ErrorCode, UntypedMessage, is_connection_terminated, is_incoming_transport_closed,
+    on_receive_notification, on_receive_request,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo,
@@ -20,7 +20,7 @@ use agent_client_protocol::{
             NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
             SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-            SetSessionConfigOptionRequest, TextContent,
+            SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
         },
     },
 };
@@ -43,15 +43,26 @@ use crate::TranslateError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TurnEvent {
-    TextChunk(String),
+    TextChunk { message_id: Option<String>, text: String },
     ThoughtChunk,
     ToolActivity,
+}
+
+#[derive(Default)]
+struct TurnState {
+    text: String,
+    message_id: Option<String>,
+    saw_tool: bool,
+    thinking: bool,
 }
 
 fn turn_event_from_update(update: &SessionUpdate) -> Option<TurnEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(text) => Some(TurnEvent::TextChunk(text.text.clone())),
+            ContentBlock::Text(text) => Some(TurnEvent::TextChunk {
+                message_id: chunk.message_id.as_ref().map(|id| id.0.as_ref().to_string()),
+                text: text.text.clone(),
+            }),
             _ => None,
         },
         SessionUpdate::AgentThoughtChunk(_) => Some(TurnEvent::ThoughtChunk),
@@ -72,7 +83,10 @@ fn parse_xai_update(params: &Value) -> Option<TurnEvent> {
             .pointer("/content/text")
             .or_else(|| update.get("content"))
             .and_then(Value::as_str)
-            .map(|s| TurnEvent::TextChunk(s.to_string())),
+            .map(|s| TurnEvent::TextChunk {
+                message_id: update.get("messageId").and_then(Value::as_str).map(String::from),
+                text: s.to_string(),
+            }),
         "agent_thought_chunk" => Some(TurnEvent::ThoughtChunk),
         "tool_call" | "tool_call_update" => Some(TurnEvent::ToolActivity),
         _ => None,
@@ -230,8 +244,9 @@ fn resolve_select_value(requested: &str, options: &SessionConfigSelectOptions, a
 
 fn resolve_service_tier_value(requested: &str, kind: &SessionConfigKind) -> Option<SessionConfigOptionValue> {
     const TIER_ALIASES: &[(&str, &[&str])] = &[
-        ("priority", &["fast", "priority"]),
-        ("fast", &["priority", "fast"]),
+        ("priority", &["fast", "priority", "on"]),
+        ("fast", &["priority", "fast", "on"]),
+        ("on", &["fast", "priority", "on"]),
         ("standard", &["off", "standard", "default"]),
         ("default", &["off", "standard", "default"]),
         ("off", &["standard", "default", "off"]),
@@ -265,7 +280,12 @@ pub struct AcpConnectOptions<'a> {
     pub cwd: &'a Path,
     pub extra_env: &'a [(&'a str, &'a str)],
     pub meta: Option<Meta>,
-    pub auth_hint: &'a str,
+    pub auth_hint: &'static str,
+    pub startup_hint: Option<&'static str>,
+    pub required_mode: Option<&'static str>,
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub service_tier: Option<&'a str>,
     pub fail_on_tool: bool,
     pub prepend_system: Option<String>,
     pub cli_session_delete: Option<(PathBuf, PathBuf)>,
@@ -274,13 +294,14 @@ pub struct AcpConnectOptions<'a> {
 }
 
 pub struct AcpSession {
-    child: Child,
+    child: Option<Child>,
     cx: ConnectionTo<Agent>,
     session_id: SessionId,
     turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     driver: Option<JoinHandle<()>>,
     stderr_tail: StderrTail,
+    auth_hint: &'static str,
     fail_on_tool: bool,
     /// Standard ACP agents without a system-prompt channel receive instructions once on turn 1.
     prepend_system: Option<String>,
@@ -289,8 +310,8 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
-    /// Spawn an ACP agent process, run `initialize` + `session/new`, and return the live session
-    /// alongside the `session/new` response. Kills the child on failure and maps auth errors.
+    /// Spawn an ACP agent process, run `initialize` + `session/new`, enforce any required mode,
+    /// and apply configured session options. Kills the child on failure and maps auth errors.
     pub async fn connect(program: &Path, opts: AcpConnectOptions<'_>) -> Result<(Self, NewSessionResponse), TranslateError> {
         let mut env = vec![("GROK_DISABLE_AUTOUPDATER", "1")];
         env.extend_from_slice(opts.extra_env);
@@ -300,13 +321,21 @@ impl AcpSession {
             stdout,
             stderr_tail,
         } = spawn_stdio(program, opts.args, opts.cwd, &env)?;
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        Self::connect_transport(transport, Some(child), stderr_tail, opts).await
+    }
 
+    async fn connect_transport(
+        transport: impl ConnectTo<Client> + 'static,
+        mut child: Option<Child>,
+        stderr_tail: StderrTail,
+        opts: AcpConnectOptions<'_>,
+    ) -> Result<(Self, NewSessionResponse), TranslateError> {
         let turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>> = Arc::new(Mutex::new(None));
         let tx_std = Arc::clone(&turn_tx);
         let tx_xai = Arc::clone(&turn_tx);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
         let driver = tokio::spawn(async move {
             let result = Client
@@ -357,18 +386,17 @@ impl AcpSession {
             }
         });
 
-        let mut child = child;
         let cx = match ready_rx.await {
             Ok(cx) => cx,
             Err(_) => {
                 driver.abort();
-                kill_and_wait(&mut child).await;
-                let tail = stderr_tail.joined();
-                let msg = if tail.is_empty() {
-                    "CLI closed stdout".to_string()
-                } else {
-                    format!("CLI closed stdout: {tail}")
-                };
+                if let Some(child) = child.as_mut() {
+                    kill_and_wait(child).await;
+                }
+                let mut msg = with_stderr("CLI closed stdout".to_string(), &stderr_tail);
+                if let Some(hint) = opts.startup_hint {
+                    msg = format!("{msg} ({hint})");
+                }
                 return Err(TranslateError::CliExit(msg));
             }
         };
@@ -377,10 +405,26 @@ impl AcpSession {
             let init = InitializeRequest::new(ProtocolVersion::V1)
                 .client_info(Implementation::new("translator-overlay", env!("CARGO_PKG_VERSION")))
                 .client_capabilities(ClientCapabilities::default());
-            await_rpc(cx.send_request(init).block_task(), opts.cancel, opts.idle_timeout).await?;
+            await_rpc(
+                cx.send_request(init).block_task(),
+                opts.cancel,
+                opts.idle_timeout,
+                &stderr_tail,
+                opts.auth_hint,
+                opts.startup_hint,
+            )
+            .await?;
 
             let req = NewSessionRequest::new(opts.cwd.to_path_buf()).meta(opts.meta);
-            await_rpc(cx.send_request(req).block_task(), opts.cancel, opts.idle_timeout).await
+            await_rpc(
+                cx.send_request(req).block_task(),
+                opts.cancel,
+                opts.idle_timeout,
+                &stderr_tail,
+                opts.auth_hint,
+                opts.startup_hint,
+            )
+            .await
         }
         .await;
 
@@ -389,30 +433,71 @@ impl AcpSession {
             Err(e) => {
                 drop(shutdown_tx);
                 driver.abort();
-                kill_and_wait(&mut child).await;
-                return Err(map_auth_failure(e, opts.auth_hint));
+                if let Some(child) = child.as_mut() {
+                    kill_and_wait(child).await;
+                }
+                return Err(e);
             }
         };
 
         let session_id = created.session_id.clone();
-        Ok((
-            Self {
-                child,
-                cx,
-                session_id,
-                turn_tx,
-                shutdown_tx: Some(shutdown_tx),
-                driver: Some(driver),
-                stderr_tail,
-                fail_on_tool: opts.fail_on_tool,
-                prepend_system: opts.prepend_system,
-                cli_session_delete: opts.cli_session_delete,
-            },
-            created,
-        ))
+        let mut session = Self {
+            child,
+            cx,
+            session_id,
+            turn_tx,
+            shutdown_tx: Some(shutdown_tx),
+            driver: Some(driver),
+            stderr_tail,
+            auth_hint: opts.auth_hint,
+            fail_on_tool: opts.fail_on_tool,
+            prepend_system: opts.prepend_system,
+            cli_session_delete: opts.cli_session_delete,
+        };
+        let config_options = created.config_options.as_deref().unwrap_or(&[]);
+        if let Some(mode) = opts.required_mode
+            && let Err(e) = session.enforce_mode(config_options, mode, opts.cancel, opts.idle_timeout).await
+        {
+            session.close().await;
+            return Err(e);
+        }
+        if let Err(e) = session
+            .apply_session_options(config_options, opts.model, opts.reasoning_effort, opts.service_tier, opts.cancel, opts.idle_timeout)
+            .await
+        {
+            session.close().await;
+            return Err(e);
+        }
+        Ok((session, created))
     }
 
-    pub async fn apply_session_options(
+    async fn enforce_mode(
+        &mut self,
+        config_options: &[SessionConfigOption],
+        mode: &str,
+        cancel: &CancellationToken,
+        idle_timeout: Duration,
+    ) -> Result<(), TranslateError> {
+        let result = match find_option(config_options, SessionConfigOptionCategory::Mode, &["mode"]) {
+            Some(opt) => {
+                let opt_id = opt.id.0.as_ref().to_string();
+                self.set_config_option(&opt_id, SessionConfigOptionValue::value_id(mode.to_string()), cancel, idle_timeout)
+                    .await
+            }
+            None => {
+                let req = SetSessionModeRequest::new(self.session_id.clone(), mode.to_string());
+                await_rpc(self.cx.send_request(req).block_task(), cancel, idle_timeout, &self.stderr_tail, self.auth_hint, None)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        result.map_err(|e| match e {
+            TranslateError::Cancelled | TranslateError::CliExit(_) => e,
+            other => TranslateError::CliProtocol(format!("Cannot enforce ACP `{mode}` mode: {other}")),
+        })
+    }
+
+    async fn apply_session_options(
         &mut self,
         config_options: &[SessionConfigOption],
         model: Option<&str>,
@@ -480,7 +565,9 @@ impl AcpSession {
         if let Some(driver) = self.driver.take() {
             let _ = timeout(Duration::from_secs(1), driver).await;
         }
-        wait_or_kill(&mut self.child).await;
+        if let Some(child) = self.child.as_mut() {
+            wait_or_kill(child).await;
+        }
         if let Some((program, cwd)) = self.cli_session_delete.take() {
             let session_id = self.session_id.0.as_ref().to_string();
             let _ = tokio::task::spawn_blocking(move || best_effort_cli_session_delete(&program, &cwd, &session_id)).await;
@@ -496,7 +583,9 @@ impl AcpSession {
         if let Some(driver) = self.driver.take() {
             driver.abort();
         }
-        kill_blocking(&mut self.child);
+        if let Some(child) = self.child.as_mut() {
+            kill_blocking(child);
+        }
         if let Some((program, cwd)) = self.cli_session_delete.take() {
             best_effort_cli_session_delete(&program, &cwd, self.session_id.0.as_ref());
         }
@@ -517,9 +606,7 @@ impl AcpSession {
         let (tx, mut rx) = mpsc::unbounded_channel();
         *self.turn_tx.lock() = Some(tx);
 
-        let mut text = String::new();
-        let mut saw_tool = false;
-        let mut thinking = false;
+        let mut state = TurnState::default();
         let prompt_req = PromptRequest::new(self.session_id.clone(), vec![ContentBlock::Text(TextContent::new(content))]);
         let prompt_fut = self.cx.send_request(prompt_req).block_task();
         tokio::pin!(prompt_fut);
@@ -528,31 +615,33 @@ impl AcpSession {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break Err(TranslateError::Cancelled),
-                res = &mut prompt_fut => break res.map_err(|e| self.map_rpc_error(e)),
-                maybe_ev = rx.recv() => match maybe_ev {
-                    Some(ev) => apply_turn_event(ev, &mut text, &mut saw_tool, &mut thinking, on_status, on_text),
-                    None => break Err(TranslateError::CliExit(self.with_stderr("CLI closed stdout".into()))),
-                },
+                res = &mut prompt_fut => break res.map_err(|e| map_rpc_error(e, &self.stderr_tail, self.auth_hint, None)),
+                Some(ev) = rx.recv() => apply_turn_event(ev, &mut state, on_status, on_text),
                 () = tokio::time::sleep(idle_timeout) => break Err(TranslateError::CliProtocol("CLI turn timed out".into())),
             }
         };
         *self.turn_tx.lock() = None;
 
         while let Ok(ev) = rx.try_recv() {
-            apply_turn_event(ev, &mut text, &mut saw_tool, &mut thinking, on_status, on_text);
+            apply_turn_event(ev, &mut state, on_status, on_text);
         }
-        if thinking {
+        if state.thinking {
             on_status(None);
         }
 
-        rpc_result?;
-        if self.fail_on_tool && saw_tool {
+        let response = rpc_result?;
+        match response.stop_reason {
+            StopReason::EndTurn => {}
+            StopReason::Cancelled => return Err(TranslateError::Cancelled),
+            other => return Err(TranslateError::CliProtocol(format!("CLI turn did not finish cleanly ({other:?})"))),
+        }
+        if self.fail_on_tool && state.saw_tool {
             return Err(TranslateError::CliProtocol("CLI session invoked a tool".into()));
         }
-        if text.trim().is_empty() {
+        if state.text.trim().is_empty() {
             return Err(TranslateError::CliProtocol("CLI session produced no assistant text".into()));
         }
-        Ok(text)
+        Ok(state.text)
     }
 
     pub async fn set_config_option(
@@ -563,21 +652,8 @@ impl AcpSession {
         idle_timeout: Duration,
     ) -> Result<(), TranslateError> {
         let req = SetSessionConfigOptionRequest::new(self.session_id.clone(), config_id.to_string(), value);
-        await_rpc(self.cx.send_request(req).block_task(), cancel, idle_timeout).await?;
+        await_rpc(self.cx.send_request(req).block_task(), cancel, idle_timeout, &self.stderr_tail, self.auth_hint, None).await?;
         Ok(())
-    }
-
-    fn map_rpc_error(&self, err: Error) -> TranslateError {
-        if is_incoming_transport_closed(&err) || is_connection_terminated(&err) {
-            TranslateError::CliExit(self.with_stderr(err.message))
-        } else {
-            TranslateError::CliProtocol(err.message)
-        }
-    }
-
-    fn with_stderr(&self, message: String) -> String {
-        let tail = self.stderr_tail.joined();
-        if tail.is_empty() { message } else { format!("{message}: {tail}") }
     }
 }
 
@@ -587,32 +663,57 @@ impl Drop for AcpSession {
     }
 }
 
+fn with_stderr(message: String, stderr_tail: &StderrTail) -> String {
+    let tail = stderr_tail.joined();
+    if tail.is_empty() { message } else { format!("{message}: {tail}") }
+}
+
+fn map_rpc_error(err: Error, stderr_tail: &StderrTail, auth_hint: &str, startup_hint: Option<&str>) -> TranslateError {
+    if is_incoming_transport_closed(&err) || is_connection_terminated(&err) {
+        let mut msg = with_stderr(err.message, stderr_tail);
+        if let Some(hint) = startup_hint {
+            msg = format!("{msg} ({hint})");
+        }
+        TranslateError::CliExit(msg)
+    } else if err.code == ErrorCode::AUTH_REQUIRED {
+        TranslateError::CliProtocol(format!("{auth_hint} ({})", err.message))
+    } else {
+        map_auth_failure(TranslateError::CliProtocol(err.message), auth_hint)
+    }
+}
+
 fn apply_turn_event(
     ev: TurnEvent,
-    text: &mut String,
-    saw_tool: &mut bool,
-    thinking: &mut bool,
+    state: &mut TurnState,
     on_status: &mut impl FnMut(Option<PipelineStatus>),
     on_text: &mut impl FnMut(&str),
 ) {
     match ev {
         TurnEvent::ThoughtChunk => {
-            if !*thinking {
-                *thinking = true;
+            if !state.thinking {
+                state.thinking = true;
                 on_status(Some(PipelineStatus::Thinking { tokens: None }));
             }
         }
-        TurnEvent::TextChunk(chunk) => {
-            if *thinking {
-                *thinking = false;
+        TurnEvent::TextChunk { message_id, text: chunk } => {
+            if state.thinking {
+                state.thinking = false;
                 on_status(None);
             }
+            if let Some(id) = message_id
+                && state.message_id.as_deref() != Some(id.as_str())
+            {
+                if state.message_id.is_some() {
+                    state.text.clear();
+                }
+                state.message_id = Some(id);
+            }
             if !chunk.is_empty() {
-                text.push_str(&chunk);
-                on_text(text);
+                state.text.push_str(&chunk);
+                on_text(&state.text);
             }
         }
-        TurnEvent::ToolActivity => *saw_tool = true,
+        TurnEvent::ToolActivity => state.saw_tool = true,
     }
 }
 
@@ -620,12 +721,21 @@ async fn await_rpc<T>(
     fut: impl std::future::Future<Output = Result<T, Error>>,
     cancel: &CancellationToken,
     idle_timeout: Duration,
+    stderr_tail: &StderrTail,
+    auth_hint: &str,
+    startup_hint: Option<&str>,
 ) -> Result<T, TranslateError> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(TranslateError::Cancelled),
-        () = tokio::time::sleep(idle_timeout) => Err(TranslateError::CliProtocol("CLI turn timed out".into())),
-        res = fut => res.map_err(|e| TranslateError::CliProtocol(e.message)),
+        () = tokio::time::sleep(idle_timeout) => {
+            let msg = match startup_hint {
+                Some(hint) => format!("CLI turn timed out ({hint})"),
+                None => "CLI turn timed out".to_string(),
+            };
+            Err(TranslateError::CliProtocol(msg))
+        }
+        res = fut => res.map_err(|e| map_rpc_error(e, stderr_tail, auth_hint, startup_hint)),
     }
 }
 
@@ -783,12 +893,33 @@ fn best_effort_cli_session_delete(program: &Path, cwd: &Path, session_id: &str) 
 #[cfg(test)]
 mod tests {
     use agent_client_protocol::v1::schema::{
-        PermissionOption, PermissionOptionId, SessionConfigSelectGroup, SessionConfigSelectOption, ToolCallId, ToolCallUpdate,
-        ToolCallUpdateFields,
+        CloseSessionResponse, ContentChunk, InitializeResponse, PermissionOption, PermissionOptionId, PromptResponse,
+        SessionConfigBoolean, SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption, SetSessionConfigOptionResponse,
+        ToolCall, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
     };
     use serde_json::json;
 
     use super::*;
+
+    fn test_opts(cancel: &CancellationToken) -> AcpConnectOptions<'_> {
+        AcpConnectOptions {
+            args: &[],
+            cwd: Path::new("."),
+            extra_env: &[],
+            meta: None,
+            auth_hint: "please sign in",
+            startup_hint: None,
+            required_mode: None,
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            fail_on_tool: true,
+            prepend_system: None,
+            cli_session_delete: None,
+            cancel,
+            idle_timeout: Duration::from_secs(2),
+        }
+    }
 
     #[test]
     fn split_cli_args_handles_quotes_and_windows_paths() {
@@ -864,7 +995,7 @@ mod tests {
 
     #[test]
     fn resolve_service_tier_value_handles_exact_aliases_and_bool() {
-        let speed = SessionConfigKind::Select(agent_client_protocol::v1::schema::SessionConfigSelect::new("off", vec![
+        let speed = SessionConfigKind::Select(SessionConfigSelect::new("off", vec![
             SessionConfigSelectOption::new("off", "Standard"),
             SessionConfigSelectOption::new("fast", "Fast"),
         ]));
@@ -873,7 +1004,16 @@ mod tests {
         assert_eq!(resolve_service_tier_value("standard", &speed), Some(SessionConfigOptionValue::value_id("off")));
         assert_eq!(resolve_service_tier_value("flex", &speed), None);
 
-        let toggle = SessionConfigKind::Boolean(agent_client_protocol::v1::schema::SessionConfigBoolean::new(false));
+        let on_off = SessionConfigKind::Select(SessionConfigSelect::new("off", vec![
+            SessionConfigSelectOption::new("off", "Off"),
+            SessionConfigSelectOption::new("on", "On"),
+        ]));
+        assert_eq!(resolve_service_tier_value("priority", &on_off), Some(SessionConfigOptionValue::value_id("on")));
+        assert_eq!(resolve_service_tier_value("fast", &on_off), Some(SessionConfigOptionValue::value_id("on")));
+        assert_eq!(resolve_service_tier_value("on", &on_off), Some(SessionConfigOptionValue::value_id("on")));
+        assert_eq!(resolve_service_tier_value("standard", &on_off), Some(SessionConfigOptionValue::value_id("off")));
+
+        let toggle = SessionConfigKind::Boolean(SessionConfigBoolean::new(false));
         assert_eq!(resolve_service_tier_value("priority", &toggle), Some(SessionConfigOptionValue::boolean(true)));
         assert_eq!(resolve_service_tier_value("off", &toggle), Some(SessionConfigOptionValue::boolean(false)));
         assert_eq!(resolve_service_tier_value("flex", &toggle), None);
@@ -883,11 +1023,24 @@ mod tests {
     fn parse_xai_update_and_stderr_tail() {
         assert_eq!(
             parse_xai_update(&json!({"update":{"sessionUpdate":"agent_message_chunk","content":"flat"}})),
-            Some(TurnEvent::TextChunk("flat".into()))
+            Some(TurnEvent::TextChunk {
+                message_id: None,
+                text: "flat".into(),
+            })
         );
+        let obj = json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "type": "text", "text": "obj" }
+            }
+        });
         assert_eq!(
-            parse_xai_update(&json!({"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"obj"}}})),
-            Some(TurnEvent::TextChunk("obj".into()))
+            parse_xai_update(&obj),
+            Some(TurnEvent::TextChunk {
+                message_id: Some("m1".into()),
+                text: "obj".into(),
+            })
         );
         assert_eq!(
             parse_xai_update(&json!({"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}})),
@@ -906,5 +1059,245 @@ mod tests {
         let joined = tail.joined();
         assert!(joined.starts_with("line-5 | "), "{joined}");
         assert!(joined.ends_with("line-24"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn session_prompt_streams_resets_on_message_id_and_prepends_system_once() {
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&prompts);
+        let agent = Agent
+            .v1()
+            .on_receive_request(
+                async move |req: InitializeRequest, responder, _cx| responder.respond(InitializeResponse::new(req.protocol_version)),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("s1")),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: PromptRequest, responder, cx| {
+                    let user_text = match req.prompt.first() {
+                        Some(ContentBlock::Text(text)) => text.text.clone(),
+                        _ => String::new(),
+                    };
+                    seen.lock().push(user_text);
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(TextContent::new("thinking")))),
+                    ))?;
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(
+                            ContentChunk::new(ContentBlock::Text(TextContent::new("commentary"))).message_id("m1"),
+                        ),
+                    ))?;
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(
+                            ContentChunk::new(ContentBlock::Text(TextContent::new("final "))).message_id("m2"),
+                        ),
+                    ))?;
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new("text"))).message_id("m2")),
+                    ))?;
+                    responder.respond(PromptResponse::new(StopReason::EndTurn))
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: CloseSessionRequest, responder, _cx| responder.respond(CloseSessionResponse::new()),
+                on_receive_request!(),
+            );
+
+        let cancel = CancellationToken::new();
+        let mut opts = test_opts(&cancel);
+        opts.prepend_system = Some("SYS".into());
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), opts).await.unwrap();
+
+        let mut statuses = Vec::new();
+        let out1 = session
+            .prompt("turn1", &cancel, Duration::from_secs(2), &mut |st| statuses.push(st), &mut |_| {})
+            .await
+            .unwrap();
+        let out2 = session.prompt("turn2", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap();
+        session.close().await;
+
+        assert_eq!(out1, "final text");
+        assert_eq!(out2, "final text");
+        assert_eq!(statuses, vec![Some(PipelineStatus::Thinking { tokens: None }), None]);
+        assert_eq!(*prompts.lock(), vec!["SYS\n\nturn1", "turn2"]);
+    }
+
+    #[tokio::test]
+    async fn session_prompt_rejects_non_end_turn_and_tool_activity() {
+        let stop_case = Arc::new(Mutex::new(StopReason::MaxTokens));
+        let stop_ref = Arc::clone(&stop_case);
+        let emit_tool = Arc::new(Mutex::new(false));
+        let tool_ref = Arc::clone(&emit_tool);
+        let agent = Agent
+            .v1()
+            .on_receive_request(
+                async move |req: InitializeRequest, responder, _cx| responder.respond(InitializeResponse::new(req.protocol_version)),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("s1")),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: PromptRequest, responder, cx| {
+                    if *tool_ref.lock() {
+                        cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::ToolCall(ToolCall::new(ToolCallId::new("tc1"), "Shell")),
+                        ))?;
+                    }
+                    cx.send_notification(SessionNotification::new(
+                        req.session_id,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new("partial")))),
+                    ))?;
+                    let reason = *stop_ref.lock();
+                    responder.respond(PromptResponse::new(reason))
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: CloseSessionRequest, responder, _cx| responder.respond(CloseSessionResponse::new()),
+                on_receive_request!(),
+            );
+
+        let cancel = CancellationToken::new();
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel)).await.unwrap();
+
+        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("MaxTokens")));
+
+        *stop_case.lock() = StopReason::Refusal;
+        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("Refusal")));
+
+        *stop_case.lock() = StopReason::EndTurn;
+        *emit_tool.lock() = true;
+        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("tool")));
+
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_prompt_maps_cancel_and_auth_errors() {
+        let mode_auth = Arc::new(Mutex::new(false));
+        let auth_ref = Arc::clone(&mode_auth);
+        let agent = Agent
+            .v1()
+            .on_receive_request(
+                async move |req: InitializeRequest, responder, _cx| responder.respond(InitializeResponse::new(req.protocol_version)),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("s1")),
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: PromptRequest, responder, _cx| {
+                    if *auth_ref.lock() {
+                        responder.respond_with_error(Error::auth_required())
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: CloseSessionRequest, responder, _cx| responder.respond(CloseSessionResponse::new()),
+                on_receive_request!(),
+            );
+
+        let cancel = CancellationToken::new();
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel)).await.unwrap();
+
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let err = session.prompt("slow", &cancel, Duration::from_secs(5), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        assert!(err.is_cancelled());
+
+        let cancel2 = CancellationToken::new();
+        *mode_auth.lock() = true;
+        let err = session.prompt("auth", &cancel2, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("please sign in")));
+
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_connect_reports_startup_exit_stderr_and_enforces_required_mode() {
+        let (client_io, server_io) = tokio::io::duplex(64);
+        drop(server_io);
+        let (read_half, write_half) = tokio::io::split(client_io);
+        let stderr = StderrTail::default();
+        stderr.push("bad flag".into());
+        let cancel = CancellationToken::new();
+        let mut opts = test_opts(&cancel);
+        opts.startup_hint = Some("use adapter");
+        let err = AcpSession::connect_transport(ByteStreams::new(write_half.compat_write(), read_half.compat()), None, stderr, opts)
+            .await
+            .err()
+            .expect("closed transport should fail");
+        assert!(matches!(err, TranslateError::CliExit(m) if m.contains("bad flag") && m.contains("use adapter")));
+
+        let make_agent = |accept_mode: bool| {
+            Agent
+                .v1()
+                .on_receive_request(
+                    async move |req: InitializeRequest, responder, _cx| responder.respond(InitializeResponse::new(req.protocol_version)),
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx| {
+                        let resp = NewSessionResponse::new("s1").config_options(vec![
+                            SessionConfigOption::select("mode", "Mode", "workspace-write", vec![
+                                SessionConfigSelectOption::new("read-only", "Read Only"),
+                                SessionConfigSelectOption::new("workspace-write", "Write"),
+                            ])
+                            .category(SessionConfigOptionCategory::Mode),
+                        ]);
+                        responder.respond(resp)
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: SetSessionConfigOptionRequest, responder, _cx| {
+                        if accept_mode {
+                            responder.respond(SetSessionConfigOptionResponse::new(Vec::new()))
+                        } else {
+                            responder.respond_with_error(Error::invalid_params())
+                        }
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest, responder, _cx| responder.respond(CloseSessionResponse::new()),
+                    on_receive_request!(),
+                )
+        };
+
+        let mut req_opts = test_opts(&cancel);
+        req_opts.required_mode = Some("read-only");
+        let err = AcpSession::connect_transport(make_agent(false), None, StderrTail::default(), req_opts)
+            .await
+            .err()
+            .expect("rejected mode should fail");
+        assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("read-only")));
+
+        let mut ok_opts = test_opts(&cancel);
+        ok_opts.required_mode = Some("read-only");
+        let (mut session, _) = AcpSession::connect_transport(make_agent(true), None, StderrTail::default(), ok_opts).await.unwrap();
+        session.close().await;
     }
 }

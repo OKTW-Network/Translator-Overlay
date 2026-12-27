@@ -26,6 +26,7 @@ thiserror = { workspace = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 translator-core = { path = "../translator-core" }
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

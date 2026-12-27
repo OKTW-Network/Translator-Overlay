@@ -6,8 +6,12 @@ mod codex;
 mod grok;
 mod opencode;
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
+use agent_client_protocol::v1::schema::NewSessionResponse;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use translator_core::{ApiConfig, ModelProvider, PipelineStatus, ReplyMode, resolve_cli_binary};
@@ -57,6 +61,35 @@ fn resolve_program(api: &ApiConfig) -> Result<PathBuf, TranslateError> {
     })
 }
 
+async fn connect_custom_acp(
+    program: &Path,
+    api: &ApiConfig,
+    cwd: &Path,
+    prepend_system: Option<String>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
+    let args = split_cli_args(&api.cli_args)?;
+    AcpSession::connect(program, AcpConnectOptions {
+        args: &args,
+        cwd,
+        extra_env: &[],
+        meta: None,
+        auth_hint: ACP_AUTH_HINT,
+        startup_hint: None,
+        required_mode: None,
+        model: Some(&api.model),
+        reasoning_effort: api.reasoning_effort.as_deref(),
+        service_tier: api.service_tier.as_deref(),
+        fail_on_tool: false,
+        prepend_system,
+        cli_session_delete: None,
+        cancel,
+        idle_timeout: timeout,
+    })
+    .await
+}
+
 pub(crate) async fn list_models(api: &ApiConfig, cancel: &CancellationToken, timeout: Duration) -> Result<Vec<String>, TranslateError> {
     let program = resolve_program(api)?;
     match api.provider {
@@ -65,21 +98,12 @@ pub(crate) async fn list_models(api: &ApiConfig, cancel: &CancellationToken, tim
         ModelProvider::CodexCli => codex::list_models(&program, cancel, timeout).await,
         ModelProvider::ClaudeCli => claude::list_models(&program, cancel, timeout).await,
         ModelProvider::Acp => {
-            let args = split_cli_args(&api.cli_args)?;
             let cwd = make_isolated_cwd()?;
-            let (session, created) = AcpSession::connect(&program, AcpConnectOptions {
-                args: &args,
-                cwd: cwd.path(),
-                extra_env: &[],
-                meta: None,
-                auth_hint: ACP_AUTH_HINT,
-                fail_on_tool: false,
-                prepend_system: None,
-                cli_session_delete: None,
-                cancel,
-                idle_timeout: timeout,
-            })
-            .await?;
+            let probe = ApiConfig {
+                cli_args: api.cli_args.clone(),
+                ..ApiConfig::default()
+            };
+            let (session, created) = connect_custom_acp(&program, &probe, cwd.path(), None, cancel, timeout).await?;
             models_after_connect(session, created).await
         }
         ModelProvider::OpenaiCompatible | ModelProvider::Builtin => {
@@ -284,38 +308,7 @@ impl CliBackend {
             ModelProvider::OpenCodeCli => opencode::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
             ModelProvider::CodexCli => codex::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
             ModelProvider::ClaudeCli => claude::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
-            ModelProvider::Acp => {
-                let args = split_cli_args(&api.cli_args)?;
-                let (mut session, created) = AcpSession::connect(&program, AcpConnectOptions {
-                    args: &args,
-                    cwd: &cwd,
-                    extra_env: &[],
-                    meta: None,
-                    auth_hint: ACP_AUTH_HINT,
-                    fail_on_tool: false,
-                    prepend_system: Some(system),
-                    cli_session_delete: None,
-                    cancel,
-                    idle_timeout: timeout,
-                })
-                .await?;
-                let opts = created.config_options.as_deref().unwrap_or(&[]);
-                if let Err(e) = session
-                    .apply_session_options(
-                        opts,
-                        Some(&api.model),
-                        api.reasoning_effort.as_deref(),
-                        api.service_tier.as_deref(),
-                        cancel,
-                        timeout,
-                    )
-                    .await
-                {
-                    session.close().await;
-                    return Err(e);
-                }
-                session
-            }
+            ModelProvider::Acp => connect_custom_acp(&program, api, &cwd, Some(system), cancel, timeout).await?.0,
             ModelProvider::OpenaiCompatible | ModelProvider::Builtin => {
                 return Err(TranslateError::CliProtocol("CLI session used with a non-CLI provider".into()));
             }

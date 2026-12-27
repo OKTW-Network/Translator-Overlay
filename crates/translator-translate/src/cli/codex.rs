@@ -4,10 +4,15 @@
 //! Isolation settings and instructions are passed via the single-line JSON `CODEX_CONFIG` env var
 //! so Windows `.cmd` shims never receive multi-line CLI arguments.
 
-use std::{path::Path, time::Duration};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use agent_client_protocol::v1::schema::NewSessionResponse;
-use serde_json::{Map, Value};
+use agent_client_protocol::v1::schema::{Meta, NewSessionResponse};
+use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use translator_core::ApiConfig;
 
@@ -20,6 +25,7 @@ use crate::{
 };
 
 const AUTH_HINT: &str = "Codex ACP (`codex-acp`) is not authenticated. Install `@agentclientprotocol/codex-acp` and sign in via Codex CLI.";
+const STARTUP_HINT: &str = "Codex now requires the `codex-acp` adapter path, not `codex.exe`";
 
 const ISOLATION_CONFIG: &[(&str, &str)] = &[
     ("project_doc_max_bytes", "0"),
@@ -82,7 +88,40 @@ fn insert_dotted_key(root: &mut Map<String, Value>, dotted: &str, value: Value) 
     current.insert(key.to_string(), value);
 }
 
-pub fn codex_config_json(system: &str, service_tier: Option<&str>) -> String {
+fn session_meta() -> Meta {
+    let mut meta = Meta::new();
+    meta.insert("codex".into(), json!({ "ephemeral": true }));
+    meta
+}
+
+fn configured_mcp_server_names(codex_home: Option<&Path>) -> Result<Vec<String>, TranslateError> {
+    let home = codex_home
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    let Some(home) = home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join("config.toml");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(TranslateError::CliProtocol(format!("Cannot verify Codex MCP isolation: {e}"))),
+    };
+    let table: toml::Table =
+        toml::from_str(&raw).map_err(|e| TranslateError::CliProtocol(format!("Cannot verify Codex MCP isolation: {e}")))?;
+    let mut names: Vec<String> =
+        table.get("mcp_servers").and_then(toml::Value::as_table).map_or_default(|s| s.keys().cloned().collect());
+    names.sort();
+    Ok(names)
+}
+
+pub fn codex_config_json(system: &str, service_tier: Option<&str>, disabled_mcp_servers: &[String]) -> String {
     let mut map = Map::new();
     for (key, raw_value) in ISOLATION_CONFIG {
         let value: Value = serde_json::from_str(raw_value).expect("constant isolation value");
@@ -90,10 +129,15 @@ pub fn codex_config_json(system: &str, service_tier: Option<&str>) -> String {
     }
     map.insert("approval_policy".into(), Value::from("never"));
     map.insert("sandbox_mode".into(), Value::from("read-only"));
-    map.insert("ephemeral".into(), Value::from(true));
     map.insert("personality".into(), Value::from("none"));
-    map.insert("base_instructions".into(), Value::from(system));
-    map.insert("developer_instructions".into(), Value::from(""));
+    map.insert("developer_instructions".into(), Value::from(system));
+    if !disabled_mcp_servers.is_empty() {
+        let mut servers = Map::new();
+        for name in disabled_mcp_servers {
+            servers.insert(name.clone(), json!({ "enabled": false }));
+        }
+        map.insert("mcp_servers".into(), Value::Object(servers));
+    }
     if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
         map.insert("service_tier".into(), Value::from(tier));
     }
@@ -108,30 +152,27 @@ pub async fn connect(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
-    let codex_config = codex_config_json(system, api.service_tier.as_deref());
-    let extra_env = [("CODEX_CONFIG", codex_config.as_str())];
-    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+    let disabled_mcp = configured_mcp_server_names(None)?;
+    let codex_config = codex_config_json(system, api.service_tier.as_deref(), &disabled_mcp);
+    let extra_env = [("CODEX_CONFIG", codex_config.as_str()), ("INITIAL_AGENT_MODE", "read-only")];
+    AcpSession::connect(program, AcpConnectOptions {
         args: &[],
         cwd,
         extra_env: &extra_env,
-        meta: None,
+        meta: Some(session_meta()),
         auth_hint: AUTH_HINT,
+        startup_hint: Some(STARTUP_HINT),
+        required_mode: Some("read-only"),
+        model: Some(&api.model),
+        reasoning_effort: api.reasoning_effort.as_deref(),
+        service_tier: api.service_tier.as_deref(),
         fail_on_tool: true,
         prepend_system: None,
         cli_session_delete: None,
         cancel,
         idle_timeout: timeout,
     })
-    .await?;
-    let opts = created.config_options.as_deref().unwrap_or(&[]);
-    if let Err(e) = session
-        .apply_session_options(opts, Some(&api.model), api.reasoning_effort.as_deref(), api.service_tier.as_deref(), cancel, timeout)
-        .await
-    {
-        session.close().await;
-        return Err(e);
-    }
-    Ok((session, created))
+    .await
 }
 
 pub async fn list_models(program: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<Vec<String>, TranslateError> {
@@ -146,7 +187,8 @@ mod tests {
 
     #[test]
     fn codex_config_json_is_single_line_isolated_and_respects_service_tier() {
-        let std_json = codex_config_json("line1\nline2", None);
+        let disabled = vec!["alpha".to_string(), "beta".to_string()];
+        let std_json = codex_config_json("line1\nline2", None, &disabled);
         assert!(!std_json.contains('\n') && !std_json.contains('\r'));
         let v: Value = serde_json::from_str(&std_json).unwrap();
         assert_eq!(v["project_doc_max_bytes"], 0);
@@ -156,16 +198,48 @@ mod tests {
         assert_eq!(v["skills"]["bundled"]["enabled"], false);
         assert_eq!(v["approval_policy"], "never");
         assert_eq!(v["sandbox_mode"], "read-only");
-        assert_eq!(v["ephemeral"], true);
+        assert!(v.get("ephemeral").is_none());
+        assert!(v.get("base_instructions").is_none());
         assert_eq!(v["personality"], "none");
-        assert_eq!(v["base_instructions"], "line1\nline2");
-        assert_eq!(v["developer_instructions"], "");
+        assert_eq!(v["developer_instructions"], "line1\nline2");
+        assert_eq!(v["mcp_servers"]["alpha"]["enabled"], false);
+        assert_eq!(v["mcp_servers"]["beta"]["enabled"], false);
         assert!(v.get("service_tier").is_none());
 
-        let fast: Value = serde_json::from_str(&codex_config_json("sys", Some(" fast "))).unwrap();
+        let fast: Value = serde_json::from_str(&codex_config_json("sys", Some(" fast "), &[])).unwrap();
         assert_eq!(fast["service_tier"], "fast");
+        assert!(fast.get("mcp_servers").is_none());
 
-        let blank: Value = serde_json::from_str(&codex_config_json("sys", Some("   "))).unwrap();
+        let blank: Value = serde_json::from_str(&codex_config_json("sys", Some("   "), &[])).unwrap();
         assert!(blank.get("service_tier").is_none());
+    }
+
+    #[test]
+    fn session_meta_requests_ephemeral_and_mcp_reader_reads_config_toml() {
+        let meta = session_meta();
+        assert_eq!(meta["codex"]["ephemeral"], true);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(configured_mcp_server_names(Some(dir.path())).unwrap().is_empty());
+
+        fs::write(dir.path().join("config.toml"), "[mcp_servers.beta]\ncommand = 'b'\n[mcp_servers.alpha]\ncommand = 'a'\n").unwrap();
+        assert_eq!(configured_mcp_server_names(Some(dir.path())).unwrap(), ["alpha", "beta"]);
+
+        fs::write(dir.path().join("config.toml"), "[mcp_servers").unwrap();
+        assert!(configured_mcp_server_names(Some(dir.path())).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed codex-acp and Codex login"]
+    async fn live_codex_acp_smoke() {
+        let program = translator_core::resolve_cli_binary(translator_core::ModelProvider::CodexCli, "").expect("codex-acp installed");
+        let cwd = make_isolated_cwd().unwrap();
+        let cancel = CancellationToken::new();
+        let (mut session, _) = connect(&program, &ApiConfig::default(), cwd.path(), "Reply with OK only.", &cancel, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let reply = session.prompt("ping", &cancel, Duration::from_secs(30), &mut |_| {}, &mut |_| {}).await.unwrap();
+        session.close().await;
+        assert!(!reply.trim().is_empty());
     }
 }

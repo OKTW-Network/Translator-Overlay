@@ -58,28 +58,24 @@ pub async fn connect(
     meta.insert("yoloMode".into(), json!(false));
 
     let args = spawn_args(&api.model, api.reasoning_effort.as_deref(), system);
-    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+    AcpSession::connect(program, AcpConnectOptions {
         args: &args,
         cwd,
         extra_env: &[],
         meta: Some(meta),
         auth_hint: AUTH_HINT,
+        startup_hint: None,
+        required_mode: None,
+        model: None,
+        reasoning_effort: None,
+        service_tier: api.service_tier.as_deref(),
         fail_on_tool: true,
         prepend_system: None,
         cli_session_delete: None,
         cancel,
         idle_timeout: timeout,
     })
-    .await?;
-    let opts = created.config_options.as_deref().unwrap_or(&[]);
-    if let Err(e) = session
-        .apply_session_options(opts, None, None, api.service_tier.as_deref(), cancel, timeout)
-        .await
-    {
-        session.close().await;
-        return Err(e);
-    }
-    Ok((session, created))
+    .await
 }
 
 pub async fn list_models(program: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<Vec<String>, TranslateError> {
