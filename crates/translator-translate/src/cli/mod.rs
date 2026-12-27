@@ -67,21 +67,18 @@ pub(crate) async fn list_models(api: &ApiConfig, cancel: &CancellationToken, tim
         ModelProvider::Acp => {
             let args = split_cli_args(&api.cli_args)?;
             let cwd = make_isolated_cwd()?;
-            let (session, created) = AcpSession::connect(
-                &program,
-                AcpConnectOptions {
-                    args: &args,
-                    cwd: cwd.path(),
-                    extra_env: &[],
-                    meta: None,
-                    auth_hint: ACP_AUTH_HINT,
-                    fail_on_tool: false,
-                    prepend_system: None,
-                    cli_session_delete: None,
-                    cancel,
-                    idle_timeout: timeout,
-                },
-            )
+            let (session, created) = AcpSession::connect(&program, AcpConnectOptions {
+                args: &args,
+                cwd: cwd.path(),
+                extra_env: &[],
+                meta: None,
+                auth_hint: ACP_AUTH_HINT,
+                fail_on_tool: false,
+                prepend_system: None,
+                cli_session_delete: None,
+                cancel,
+                idle_timeout: timeout,
+            })
             .await?;
             models_after_connect(session, created).await
         }
@@ -289,21 +286,18 @@ impl CliBackend {
             ModelProvider::ClaudeCli => claude::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
             ModelProvider::Acp => {
                 let args = split_cli_args(&api.cli_args)?;
-                let (mut session, created) = AcpSession::connect(
-                    &program,
-                    AcpConnectOptions {
-                        args: &args,
-                        cwd: &cwd,
-                        extra_env: &[],
-                        meta: None,
-                        auth_hint: ACP_AUTH_HINT,
-                        fail_on_tool: false,
-                        prepend_system: Some(system),
-                        cli_session_delete: None,
-                        cancel,
-                        idle_timeout: timeout,
-                    },
-                )
+                let (mut session, created) = AcpSession::connect(&program, AcpConnectOptions {
+                    args: &args,
+                    cwd: &cwd,
+                    extra_env: &[],
+                    meta: None,
+                    auth_hint: ACP_AUTH_HINT,
+                    fail_on_tool: false,
+                    prepend_system: Some(system),
+                    cli_session_delete: None,
+                    cancel,
+                    idle_timeout: timeout,
+                })
                 .await?;
                 let opts = created.config_options.as_deref().unwrap_or(&[]);
                 if let Err(e) = session

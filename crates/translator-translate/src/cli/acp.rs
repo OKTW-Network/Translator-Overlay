@@ -17,10 +17,10 @@ use agent_client_protocol::{
         ConnectionTo,
         schema::{
             CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, Implementation, InitializeRequest, Meta,
-            NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionNotification,
-            SessionUpdate, SetSessionConfigOptionRequest, TextContent,
+            NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+            RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+            SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+            SetSessionConfigOptionRequest, TextContent,
         },
     },
 };
@@ -430,11 +430,11 @@ impl AcpSession {
         }
 
         if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
-            let (opt_id, value) = match find_option(
-                config_options,
-                SessionConfigOptionCategory::ThoughtLevel,
-                &["thought_level", "reasoning_effort", "effort"],
-            ) {
+            let (opt_id, value) = match find_option(config_options, SessionConfigOptionCategory::ThoughtLevel, &[
+                "thought_level",
+                "reasoning_effort",
+                "effort",
+            ]) {
                 Some(opt) => {
                     let resolved = match &opt.kind {
                         SessionConfigKind::Select(sel) => {
@@ -452,11 +452,7 @@ impl AcpSession {
         }
 
         if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
-            match find_option(
-                config_options,
-                SessionConfigOptionCategory::Speed,
-                &["speed", "fast", "service_tier", "serviceTier"],
-            ) {
+            match find_option(config_options, SessionConfigOptionCategory::Speed, &["speed", "fast", "service_tier", "serviceTier"]) {
                 Some(opt) => match resolve_service_tier_value(tier, &opt.kind) {
                     Some(value) => {
                         let opt_id = opt.id.0.as_ref().to_string();
@@ -798,10 +794,14 @@ mod tests {
     fn split_cli_args_handles_quotes_and_windows_paths() {
         assert_eq!(split_cli_args("").unwrap(), Vec::<String>::new());
         assert_eq!(split_cli_args("  --acp   --verbose ").unwrap(), ["--acp", "--verbose"]);
-        assert_eq!(
-            split_cli_args(r#"--dir "C:\Program Files\Agent" --tag 'a b' --q "say \"hi\"""#).unwrap(),
-            ["--dir", r"C:\Program Files\Agent", "--tag", "a b", "--q", r#"say "hi""#]
-        );
+        assert_eq!(split_cli_args(r#"--dir "C:\Program Files\Agent" --tag 'a b' --q "say \"hi\"""#).unwrap(), [
+            "--dir",
+            r"C:\Program Files\Agent",
+            "--tag",
+            "a b",
+            "--q",
+            r#"say "hi""#
+        ]);
         assert!(split_cli_args("--unclosed \"abc").is_err());
         assert!(split_cli_args("--unclosed 'abc").is_err());
     }
@@ -842,46 +842,32 @@ mod tests {
         let flat = NewSessionResponse::new("s1").config_options(vec![
             SessionConfigOption::select("mode", "Mode", "ask", vec![SessionConfigSelectOption::new("ask", "Ask")])
                 .category(SessionConfigOptionCategory::Mode),
-            SessionConfigOption::select(
-                "model",
-                "Model",
-                "grok-4.6",
-                vec![
-                    SessionConfigSelectOption::new("grok-4.6", "Grok 4.6"),
-                    SessionConfigSelectOption::new(" grok-4.5 ", "Grok 4.5"),
-                    SessionConfigSelectOption::new("grok-4.6", "dup"),
-                ],
-            )
+            SessionConfigOption::select("model", "Model", "grok-4.6", vec![
+                SessionConfigSelectOption::new("grok-4.6", "Grok 4.6"),
+                SessionConfigSelectOption::new(" grok-4.5 ", "Grok 4.5"),
+                SessionConfigSelectOption::new("grok-4.6", "dup"),
+            ])
             .category(SessionConfigOptionCategory::Model),
         ]);
         assert_eq!(models_from_session_new(&flat), ["grok-4.6", "grok-4.5"]);
 
-        let grouped = NewSessionResponse::new("s1").config_options(vec![SessionConfigOption::select(
-            "model",
-            "Model",
-            "opencode/gpt-5",
-            vec![SessionConfigSelectGroup::new(
-                "recommended",
-                "Recommended",
-                vec![
+        let grouped =
+            NewSessionResponse::new("s1").config_options(vec![SessionConfigOption::select("model", "Model", "opencode/gpt-5", vec![
+                SessionConfigSelectGroup::new("recommended", "Recommended", vec![
                     SessionConfigSelectOption::new("opencode/gpt-5", "GPT-5"),
                     SessionConfigSelectOption::new("anthropic/claude-sonnet-4-5", "Sonnet"),
-                ],
-            )],
-        )]);
+                ]),
+            ])]);
         assert_eq!(models_from_session_new(&grouped), ["opencode/gpt-5", "anthropic/claude-sonnet-4-5"]);
         assert!(models_from_session_new(&NewSessionResponse::new("s1")).is_empty());
     }
 
     #[test]
     fn resolve_service_tier_value_handles_exact_aliases_and_bool() {
-        let speed = SessionConfigKind::Select(agent_client_protocol::v1::schema::SessionConfigSelect::new(
-            "off",
-            vec![
-                SessionConfigSelectOption::new("off", "Standard"),
-                SessionConfigSelectOption::new("fast", "Fast"),
-            ],
-        ));
+        let speed = SessionConfigKind::Select(agent_client_protocol::v1::schema::SessionConfigSelect::new("off", vec![
+            SessionConfigSelectOption::new("off", "Standard"),
+            SessionConfigSelectOption::new("fast", "Fast"),
+        ]));
         assert_eq!(resolve_service_tier_value("priority", &speed), Some(SessionConfigOptionValue::value_id("fast")));
         assert_eq!(resolve_service_tier_value("fast", &speed), Some(SessionConfigOptionValue::value_id("fast")));
         assert_eq!(resolve_service_tier_value("standard", &speed), Some(SessionConfigOptionValue::value_id("off")));

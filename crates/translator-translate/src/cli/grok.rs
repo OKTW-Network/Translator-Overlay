@@ -58,21 +58,18 @@ pub async fn connect(
     meta.insert("yoloMode".into(), json!(false));
 
     let args = spawn_args(&api.model, api.reasoning_effort.as_deref(), system);
-    let (mut session, created) = AcpSession::connect(
-        program,
-        AcpConnectOptions {
-            args: &args,
-            cwd,
-            extra_env: &[],
-            meta: Some(meta),
-            auth_hint: AUTH_HINT,
-            fail_on_tool: true,
-            prepend_system: None,
-            cli_session_delete: None,
-            cancel,
-            idle_timeout: timeout,
-        },
-    )
+    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+        args: &args,
+        cwd,
+        extra_env: &[],
+        meta: Some(meta),
+        auth_hint: AUTH_HINT,
+        fail_on_tool: true,
+        prepend_system: None,
+        cli_session_delete: None,
+        cancel,
+        idle_timeout: timeout,
+    })
     .await?;
     let opts = created.config_options.as_deref().unwrap_or(&[]);
     if let Err(e) = session

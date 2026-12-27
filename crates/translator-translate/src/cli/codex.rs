@@ -19,8 +19,7 @@ use crate::{
     },
 };
 
-const AUTH_HINT: &str =
-    "Codex ACP (`codex-acp`) is not authenticated. Install `@agentclientprotocol/codex-acp` and sign in via Codex CLI.";
+const AUTH_HINT: &str = "Codex ACP (`codex-acp`) is not authenticated. Install `@agentclientprotocol/codex-acp` and sign in via Codex CLI.";
 
 const ISOLATION_CONFIG: &[(&str, &str)] = &[
     ("project_doc_max_bytes", "0"),
@@ -111,32 +110,22 @@ pub async fn connect(
 ) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
     let codex_config = codex_config_json(system, api.service_tier.as_deref());
     let extra_env = [("CODEX_CONFIG", codex_config.as_str())];
-    let (mut session, created) = AcpSession::connect(
-        program,
-        AcpConnectOptions {
-            args: &[],
-            cwd,
-            extra_env: &extra_env,
-            meta: None,
-            auth_hint: AUTH_HINT,
-            fail_on_tool: true,
-            prepend_system: None,
-            cli_session_delete: None,
-            cancel,
-            idle_timeout: timeout,
-        },
-    )
+    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+        args: &[],
+        cwd,
+        extra_env: &extra_env,
+        meta: None,
+        auth_hint: AUTH_HINT,
+        fail_on_tool: true,
+        prepend_system: None,
+        cli_session_delete: None,
+        cancel,
+        idle_timeout: timeout,
+    })
     .await?;
     let opts = created.config_options.as_deref().unwrap_or(&[]);
     if let Err(e) = session
-        .apply_session_options(
-            opts,
-            Some(&api.model),
-            api.reasoning_effort.as_deref(),
-            api.service_tier.as_deref(),
-            cancel,
-            timeout,
-        )
+        .apply_session_options(opts, Some(&api.model), api.reasoning_effort.as_deref(), api.service_tier.as_deref(), cancel, timeout)
         .await
     {
         session.close().await;

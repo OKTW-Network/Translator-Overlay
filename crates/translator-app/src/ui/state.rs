@@ -7,9 +7,9 @@ use rust_i18n::t;
 use translator_capture::{WindowInfo, list_windows};
 use translator_core::{
     ApiConfig, ApiProfile, ApiProfileFile, AppConfig, DictionaryPair, HotkeyAction, ModelProvider, NormRect, OVERLAY_FONT_PX_DEFAULT,
-    OVERLAY_FONT_PX_MAX, OVERLAY_FONT_PX_MIN, OverlayConfig, PipelineStatus, RegionPreset, RegionPresetFile, UiLanguage,
-    api_profiles_path, config_path, delete_profile, dictionaries_dir, format_argb_hex, is_valid_profile_name,
-    list_dictionary_names_default, load_profile_pairs, parse_argb_hex, region_presets_path, sanitize_pairs, save_profile_pairs,
+    OVERLAY_FONT_PX_MAX, OVERLAY_FONT_PX_MIN, OverlayConfig, PipelineStatus, RegionPreset, RegionPresetFile, UiLanguage, api_profiles_path,
+    config_path, delete_profile, dictionaries_dir, format_argb_hex, is_valid_profile_name, list_dictionary_names_default,
+    load_profile_pairs, parse_argb_hex, region_presets_path, sanitize_pairs, save_profile_pairs,
 };
 
 use crate::{
@@ -813,9 +813,7 @@ pub fn form_validation_error(ui: &UiShared) -> Option<Cow<'static, str>> {
     if ui.optional.reasoning_enabled && ui.optional.reasoning_str.trim().is_empty() {
         return Some(t!("err.reasoning_empty"));
     }
-    if ui.draft.api.provider != ModelProvider::Builtin
-        && ui.optional.service_tier_enabled
-        && ui.optional.service_tier_str.trim().is_empty()
+    if ui.draft.api.provider != ModelProvider::Builtin && ui.optional.service_tier_enabled && ui.optional.service_tier_str.trim().is_empty()
     {
         return Some(t!("err.service_tier_empty"));
     }

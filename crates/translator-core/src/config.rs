@@ -896,11 +896,7 @@ background = "#c8000011"
         api.model = "leftover".into();
         api.blank_inapplicable();
         assert!(
-            api.base_url.is_empty()
-                && api.api_key.is_empty()
-                && api.cli_path.is_empty()
-                && api.cli_args.is_empty()
-                && api.model.is_empty()
+            api.base_url.is_empty() && api.api_key.is_empty() && api.cli_path.is_empty() && api.cli_args.is_empty() && api.model.is_empty()
         );
         assert_eq!(api.http_api, HttpApi::ChatCompletions);
         assert!(api.structured_outputs && api.stream && api.send_reasoning_content);

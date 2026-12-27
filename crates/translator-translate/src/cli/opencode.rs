@@ -35,33 +35,23 @@ pub async fn connect(
         .map_err(|e| TranslateError::CliProtocol(format!("write isolated opencode.json: {e}")))?;
     let args = ["acp".into()];
     let extra_env = [("OPENCODE_DISABLE_CLAUDE_CODE", "1"), ("OPENCODE_PURE", "1")];
-    let (mut session, created) = AcpSession::connect(
-        program,
-        AcpConnectOptions {
-            args: &args,
-            cwd,
-            extra_env: &extra_env,
-            meta: None,
-            auth_hint: AUTH_HINT,
-            fail_on_tool: false,
-            prepend_system: None,
-            cli_session_delete: Some((program.to_path_buf(), cwd.to_path_buf())),
-            cancel,
-            idle_timeout: timeout,
-        },
-    )
+    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+        args: &args,
+        cwd,
+        extra_env: &extra_env,
+        meta: None,
+        auth_hint: AUTH_HINT,
+        fail_on_tool: false,
+        prepend_system: None,
+        cli_session_delete: Some((program.to_path_buf(), cwd.to_path_buf())),
+        cancel,
+        idle_timeout: timeout,
+    })
     .await?;
 
     let opts = created.config_options.as_deref().unwrap_or(&[]);
     if let Err(e) = session
-        .apply_session_options(
-            opts,
-            Some(&api.model),
-            api.reasoning_effort.as_deref(),
-            api.service_tier.as_deref(),
-            cancel,
-            timeout,
-        )
+        .apply_session_options(opts, Some(&api.model), api.reasoning_effort.as_deref(), api.service_tier.as_deref(), cancel, timeout)
         .await
     {
         // Dropping the session would kill it and run the delete on this async worker.

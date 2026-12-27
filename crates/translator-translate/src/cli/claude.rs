@@ -52,33 +52,23 @@ pub async fn connect(
     timeout: Duration,
 ) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
     let extra_env = [("DISABLE_AUTOUPDATER", "1")];
-    let (mut session, created) = AcpSession::connect(
-        program,
-        AcpConnectOptions {
-            args: &[],
-            cwd,
-            extra_env: &extra_env,
-            meta: Some(session_meta(system)),
-            auth_hint: AUTH_HINT,
-            fail_on_tool: true,
-            prepend_system: None,
-            cli_session_delete: None,
-            cancel,
-            idle_timeout: timeout,
-        },
-    )
+    let (mut session, created) = AcpSession::connect(program, AcpConnectOptions {
+        args: &[],
+        cwd,
+        extra_env: &extra_env,
+        meta: Some(session_meta(system)),
+        auth_hint: AUTH_HINT,
+        fail_on_tool: true,
+        prepend_system: None,
+        cli_session_delete: None,
+        cancel,
+        idle_timeout: timeout,
+    })
     .await?;
 
     let opts = created.config_options.as_deref().unwrap_or(&[]);
     if let Err(e) = session
-        .apply_session_options(
-            opts,
-            Some(&api.model),
-            api.reasoning_effort.as_deref(),
-            api.service_tier.as_deref(),
-            cancel,
-            timeout,
-        )
+        .apply_session_options(opts, Some(&api.model), api.reasoning_effort.as_deref(), api.service_tier.as_deref(), cancel, timeout)
         .await
     {
         session.close().await;

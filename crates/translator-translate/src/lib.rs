@@ -900,9 +900,7 @@ impl TranslateClient {
             backend.close().await;
             return Err(TranslateError::Cancelled);
         }
-        backend
-            .complete(&self.config, messages, cancel, epoch, on_status, on_text)
-            .await
+        backend.complete(&self.config, messages, cancel, epoch, on_status, on_text).await
     }
 
     pub async fn complete_with_retry_on(
