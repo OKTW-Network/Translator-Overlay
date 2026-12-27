@@ -425,7 +425,7 @@ impl AcpSession {
             let opt_id = find_option(config_options, SessionConfigOptionCategory::Model, &["model"])
                 .map_or("model", |opt| opt.id.0.as_ref())
                 .to_string();
-            self.set_config_option(&opt_id, SessionConfigOptionValue::value_id(model), cancel, idle_timeout)
+            self.set_config_option(&opt_id, SessionConfigOptionValue::value_id(model.to_string()), cancel, idle_timeout)
                 .await?;
         }
 
@@ -444,7 +444,7 @@ impl AcpSession {
                     };
                     (opt.id.0.as_ref().to_string(), SessionConfigOptionValue::value_id(resolved))
                 }
-                None => ("effort".to_string(), SessionConfigOptionValue::value_id(effort)),
+                None => ("effort".to_string(), SessionConfigOptionValue::value_id(effort.to_string())),
             };
             if let Err(e) = self.set_config_option(&opt_id, value, cancel, idle_timeout).await {
                 tracing::warn!(error = %e, option = %opt_id, "ACP effort option rejected; using default");
