@@ -160,10 +160,12 @@ pub enum ModelProvider {
     /// Local OpenCode CLI over ACP stdio (`opencode acp`).
     #[serde(rename = "opencode_cli")]
     OpenCodeCli,
-    /// Local Codex CLI over app-server stdio (`codex app-server`).
+    /// Local Codex ACP adapter over stdio (`codex-acp`).
     CodexCli,
-    /// Local Claude Code CLI over stream-json stdio (`claude -p --input-format stream-json`).
+    /// Local Claude Code ACP adapter over stdio (`claude-agent-acp`).
     ClaudeCli,
+    /// Custom ACP agent over stdio (`cli_path` + `cli_args`).
+    Acp,
 }
 
 /// HTTP wire format when [`ModelProvider::OpenaiCompatible`] is selected.
@@ -186,18 +188,9 @@ pub enum ReplyMode {
     PlainText,
 }
 
-/// Preferred processing tier when the selected provider supports one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceTier {
-    #[default]
-    Standard,
-    Priority,
-}
-
 impl ModelProvider {
     pub fn is_cli(self) -> bool {
-        matches!(self, Self::GrokCli | Self::OpenCodeCli | Self::CodexCli | Self::ClaudeCli)
+        matches!(self, Self::GrokCli | Self::OpenCodeCli | Self::CodexCli | Self::ClaudeCli | Self::Acp)
     }
 
     pub fn is_http(self) -> bool {
@@ -207,19 +200,16 @@ impl ModelProvider {
     /// Default executable name when `cli_path` is empty.
     pub fn default_bin(self) -> &'static str {
         match self {
-            Self::OpenaiCompatible | Self::Builtin => "",
+            Self::OpenaiCompatible | Self::Builtin | Self::Acp => "",
             Self::GrokCli => "grok",
             Self::OpenCodeCli => "opencode",
-            Self::CodexCli => "codex",
-            Self::ClaudeCli => "claude",
+            Self::CodexCli => "codex-acp",
+            Self::ClaudeCli => "claude-agent-acp",
         }
     }
 }
 
 /// Locate `cli_path` or the provider default on `PATH`.
-///
-/// Claude Code's native installer puts `claude.exe` in `%USERPROFILE%\.local\bin`, which is
-/// not always on `PATH` for GUI processes, so that location is tried last.
 pub fn resolve_cli_binary(provider: ModelProvider, cli_path: &str) -> Option<PathBuf> {
     if !provider.is_cli() {
         return None;
@@ -237,15 +227,7 @@ pub fn resolve_cli_binary(provider: ModelProvider, cli_path: &str) -> Option<Pat
         }
         return None;
     }
-    find_on_path(provider.default_bin(), &path_var).or_else(|| {
-        if provider != ModelProvider::ClaudeCli {
-            return None;
-        }
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
-        let exe = if cfg!(windows) { "claude.exe" } else { "claude" };
-        let path = PathBuf::from(home).join(".local").join("bin").join(exe);
-        path.is_file().then_some(path)
-    })
+    find_on_path(provider.default_bin(), &path_var)
 }
 
 /// Search the directories in `path_var` for `name`.
@@ -287,12 +269,18 @@ pub struct ApiConfig {
     /// HTTP endpoint style. Ignored for CLI providers.
     #[serde(skip_serializing_if = "is_default")]
     pub http_api: HttpApi,
-    /// Absolute path or bare command. Empty = look up `grok` / `opencode` / `codex` / `claude` on PATH.
+    /// Absolute path or bare command. Empty = look up `grok` / `opencode` / `codex-acp` / `claude-agent-acp` on PATH.
+    /// Required when [`ModelProvider::Acp`] is selected.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cli_path: String,
-    /// Preferred processing tier. Ignored by providers that do not support it.
-    #[serde(skip_serializing_if = "is_default")]
-    pub service_tier: ServiceTier,
+    /// Extra arguments passed to the executable when [`ModelProvider::Acp`] is selected.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cli_args: String,
+    /// Optional service tier value (`priority`, `fast`, `flex`, etc.).
+    /// Sent verbatim on HTTP requests and matched against ACP `configOptions` when supported.
+    /// `None` omits the parameter completely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// Built-in model catalog id. Empty = the first catalog entry. Only for [`ModelProvider::Builtin`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub builtin_model: String,
@@ -354,7 +342,8 @@ impl Default for ApiConfig {
             provider: ModelProvider::Builtin,
             http_api: HttpApi::ChatCompletions,
             cli_path: String::new(),
-            service_tier: ServiceTier::Standard,
+            cli_args: String::new(),
+            service_tier: None,
             builtin_model: String::new(),
             builtin_device: OcrDevice::default(),
             builtin_context_tokens: 4096,
@@ -396,10 +385,11 @@ impl ApiConfig {
         if !self.provider.is_cli() {
             self.cli_path.clear();
         }
-        if self.provider != ModelProvider::CodexCli {
-            self.service_tier = defaults.service_tier;
+        if self.provider != ModelProvider::Acp {
+            self.cli_args.clear();
         }
         if self.provider == ModelProvider::Builtin {
+            self.service_tier = None;
             self.model.clear();
         } else {
             self.builtin_model.clear();
@@ -901,25 +891,45 @@ background = "#c8000011"
         api.stream = false;
         api.send_reasoning_content = false;
         api.cli_path = "grok".into();
-        api.service_tier = ServiceTier::Priority;
+        api.cli_args = "--acp".into();
+        api.service_tier = Some("priority".into());
         api.model = "leftover".into();
         api.blank_inapplicable();
-        assert!(api.base_url.is_empty() && api.api_key.is_empty() && api.cli_path.is_empty() && api.model.is_empty());
+        assert!(
+            api.base_url.is_empty()
+                && api.api_key.is_empty()
+                && api.cli_path.is_empty()
+                && api.cli_args.is_empty()
+                && api.model.is_empty()
+        );
         assert_eq!(api.http_api, HttpApi::ChatCompletions);
         assert!(api.structured_outputs && api.stream && api.send_reasoning_content);
-        assert_eq!(api.service_tier, ServiceTier::Standard);
+        assert_eq!(api.service_tier, None);
         assert_eq!(api.builtin_device, OcrDevice::Directml);
         assert!(!api.builtin_dry);
 
         api.provider = ModelProvider::OpenaiCompatible;
         api.builtin_context_tokens = 8192;
         api.builtin_output_ratio = 2.0;
+        api.service_tier = Some("flex".into());
+        api.cli_args = "--leftover".into();
         api.blank_inapplicable();
         assert!(api.builtin_model.is_empty());
+        assert!(api.cli_args.is_empty());
+        assert_eq!(api.service_tier.as_deref(), Some("flex"));
         assert_eq!(api.builtin_device, OcrDevice::default());
         assert_eq!(api.builtin_context_tokens, 4096);
         assert!((api.builtin_output_ratio - 4.0).abs() < f32::EPSILON);
         assert!(api.builtin_dry);
+
+        api.provider = ModelProvider::Acp;
+        api.cli_path = "my-agent".into();
+        api.cli_args = "--stdio".into();
+        api.service_tier = Some("priority".into());
+        api.blank_inapplicable();
+        assert_eq!(api.cli_path, "my-agent");
+        assert_eq!(api.cli_args, "--stdio");
+        assert_eq!(api.service_tier.as_deref(), Some("priority"));
     }
 
     #[test]
@@ -936,9 +946,11 @@ background = "#c8000011"
         assert_eq!(resolve_cli_binary(ModelProvider::GrokCli, &format!(" {file_str} ")), Some(file));
 
         assert!(resolve_cli_binary(ModelProvider::GrokCli, r"C:\definitely-missing\grok.exe").is_none());
-        assert!(resolve_cli_binary(ModelProvider::CodexCli, r"Z:\no-such-codex.exe").is_none());
+        assert!(resolve_cli_binary(ModelProvider::CodexCli, r"Z:\no-such-codex-acp.exe").is_none());
         assert!(resolve_cli_binary(ModelProvider::OpenCodeCli, r"Z:\no-such-opencode.exe").is_none());
-        assert!(resolve_cli_binary(ModelProvider::ClaudeCli, r"Z:\no-such-claude.exe").is_none());
+        assert!(resolve_cli_binary(ModelProvider::ClaudeCli, r"Z:\no-such-claude-agent-acp.exe").is_none());
+        assert!(resolve_cli_binary(ModelProvider::Acp, "").is_none());
+        assert!(resolve_cli_binary(ModelProvider::Acp, r"Z:\no-such-acp.exe").is_none());
     }
 
     #[cfg(windows)]

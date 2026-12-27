@@ -55,7 +55,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::config::{HttpApi, ModelProvider, ServiceTier};
+    use crate::config::{HttpApi, ModelProvider};
 
     fn sample_http() -> ApiConfig {
         ApiConfig {
@@ -64,6 +64,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             api_key: "sk-test".into(),
             model: "gpt-4o-mini".into(),
+            service_tier: Some("priority".into()),
             temperature: Some(0.4),
             max_tokens: Some(1024),
             ..ApiConfig::default()
@@ -75,7 +76,7 @@ mod tests {
             provider: ModelProvider::GrokCli,
             cli_path: r"C:\tools\grok.exe".into(),
             model: "grok-4.5".into(),
-            service_tier: ServiceTier::Standard,
+            service_tier: None,
             reasoning_effort: Some("high".into()),
             ..ApiConfig::default()
         }
@@ -87,24 +88,26 @@ mod tests {
         let path = dir.path().join("api-profiles.toml");
         let mut http = sample_http();
         http.cli_path = r"C:\tools\leftover.exe".into();
-        http.service_tier = ServiceTier::Priority;
+        http.cli_args = "--leftover".into();
         let mut cli = sample_cli();
         cli.base_url = "https://should-not-stick.example/v1".into();
         cli.api_key = "sk-nope".into();
         cli.http_api = HttpApi::Responses;
+        cli.cli_args = "--ignored".into();
         cli.structured_outputs = false;
         cli.stream = false;
         cli.send_reasoning_content = false;
         cli.temperature = Some(0.2);
-        let expected_codex = ApiConfig {
-            provider: ModelProvider::CodexCli,
-            cli_path: r"C:\tools\codex.exe".into(),
-            model: "gpt-5.6".into(),
-            service_tier: ServiceTier::Priority,
+        let expected_acp = ApiConfig {
+            provider: ModelProvider::Acp,
+            cli_path: r"C:\tools\custom-acp.exe".into(),
+            cli_args: "--stdio --fast".into(),
+            model: "gemini-2.5".into(),
+            service_tier: Some("fast".into()),
             ..ApiConfig::default()
         };
-        let mut codex = expected_codex.clone();
-        codex.base_url = "https://should-not-stick.example/v1".into();
+        let mut acp = expected_acp.clone();
+        acp.base_url = "https://should-not-stick.example/v1".into();
         let mut file = ApiProfileFile {
             profiles: vec![
                 ApiProfile {
@@ -116,8 +119,8 @@ mod tests {
                     api: cli,
                 },
                 ApiProfile {
-                    name: "Codex".into(),
-                    api: codex,
+                    name: "Custom".into(),
+                    api: acp,
                 },
             ],
         };
@@ -127,27 +130,32 @@ mod tests {
         let mut sections = text.split("[[profiles]]").skip(1);
         let http_section = sections.next().expect("http profile");
         let cli_section = sections.next().expect("cli profile");
-        let codex_section = sections.next().expect("codex profile");
+        let acp_section = sections.next().expect("acp profile");
         assert!(http_section.contains("name = \"OpenAI\""), "{http_section}");
         assert!(http_section.contains("provider = \"openai_compatible\""), "{http_section}");
         assert!(http_section.contains("base_url = \"https://api.openai.com/v1\""), "{http_section}");
         assert!(http_section.contains("api_key = \"sk-test\""), "{http_section}");
+        assert!(http_section.contains("service_tier = \"priority\""), "{http_section}");
         assert!(!http_section.contains("cli_path"), "{http_section}");
-        assert!(!http_section.contains("service_tier"), "{http_section}");
+        assert!(!http_section.contains("cli_args"), "{http_section}");
         assert!(cli_section.contains("cli_path"), "{cli_section}");
         assert!(cli_section.contains("temperature"), "{cli_section}");
         for key in [
             "base_url",
             "api_key",
             "http_api",
+            "cli_args",
+            "service_tier",
             "structured_outputs",
             "stream",
             "send_reasoning_content",
         ] {
             assert!(!cli_section.contains(key), "{key}");
         }
-        assert!(codex_section.contains("service_tier = \"priority\""), "{codex_section}");
-        assert!(!codex_section.contains("base_url"), "{codex_section}");
+        assert!(acp_section.contains("provider = \"acp\""), "{acp_section}");
+        assert!(acp_section.contains("cli_args = \"--stdio --fast\""), "{acp_section}");
+        assert!(acp_section.contains("service_tier = \"fast\""), "{acp_section}");
+        assert!(!acp_section.contains("base_url"), "{acp_section}");
         assert!(!text.contains("[profiles.api]"), "flatten should not nest api:\n{text}");
 
         let loaded = ApiProfileFile::load_or_empty_at(&path).unwrap();
@@ -158,15 +166,15 @@ mod tests {
             provider: ModelProvider::GrokCli,
             cli_path: r"C:\tools\grok.exe".into(),
             model: "grok-4.5".into(),
-            service_tier: ServiceTier::Standard,
+            service_tier: None,
             reasoning_effort: Some("high".into()),
             temperature: Some(0.2),
             ..ApiConfig::default()
         };
         assert_eq!(loaded.profiles[1].name, "Grok");
         assert_eq!(loaded.profiles[1].api, expected_cli);
-        assert_eq!(loaded.profiles[2].name, "Codex");
-        assert_eq!(loaded.profiles[2].api, expected_codex);
+        assert_eq!(loaded.profiles[2].name, "Custom");
+        assert_eq!(loaded.profiles[2].api, expected_acp);
     }
 
     #[test]

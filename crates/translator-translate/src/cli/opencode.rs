@@ -2,14 +2,15 @@
 
 use std::{fs, path::Path, time::Duration};
 
-use serde_json::Value;
+use agent_client_protocol::v1::schema::NewSessionResponse;
 use tokio_util::sync::CancellationToken;
+use translator_core::ApiConfig;
 
 use crate::{
     TranslateError,
     cli::{
+        acp::{AcpConnectOptions, AcpSession, models_after_connect},
         make_isolated_cwd,
-        rpc::{AcpSession, JsonRpcChild, acp_open, models_after_connect},
     },
 };
 
@@ -23,37 +24,49 @@ const OPENCODE_JSON: &str = r#"{"tools":{"skill":false,"execute":false},"permiss
 
 pub async fn connect(
     program: &Path,
-    model: &str,
-    reasoning_effort: Option<&str>,
+    api: &ApiConfig,
     cwd: &Path,
     system: &str,
     cancel: &CancellationToken,
     timeout: Duration,
-) -> Result<(AcpSession, Value), TranslateError> {
+) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
     fs::write(cwd.join("TRANSLATE.md"), system).map_err(|e| TranslateError::CliProtocol(format!("write isolated TRANSLATE.md: {e}")))?;
     fs::write(cwd.join("opencode.json"), OPENCODE_JSON)
         .map_err(|e| TranslateError::CliProtocol(format!("write isolated opencode.json: {e}")))?;
+    let args = ["acp".into()];
     let extra_env = [("OPENCODE_DISABLE_CLAUDE_CODE", "1"), ("OPENCODE_PURE", "1")];
-    let rpc = JsonRpcChild::spawn(program, &["acp".into()], cwd, &extra_env, true)?;
-    let session = serde_json::json!({
-        "cwd": cwd.to_string_lossy(),
-        "mcpServers": []
-    });
-    let (rpc, session_id, created) = acp_open(rpc, session, AUTH_HINT, cancel, timeout).await?;
-    let mut session = AcpSession::new(rpc, session_id, false, Some((program.to_path_buf(), cwd.to_path_buf())));
+    let (mut session, created) = AcpSession::connect(
+        program,
+        AcpConnectOptions {
+            args: &args,
+            cwd,
+            extra_env: &extra_env,
+            meta: None,
+            auth_hint: AUTH_HINT,
+            fail_on_tool: false,
+            prepend_system: None,
+            cli_session_delete: Some((program.to_path_buf(), cwd.to_path_buf())),
+            cancel,
+            idle_timeout: timeout,
+        },
+    )
+    .await?;
 
-    if !model.trim().is_empty()
-        && let Err(e) = session.set_config_option("model", model.trim(), cancel, timeout).await
+    let opts = created.config_options.as_deref().unwrap_or(&[]);
+    if let Err(e) = session
+        .apply_session_options(
+            opts,
+            Some(&api.model),
+            api.reasoning_effort.as_deref(),
+            api.service_tier.as_deref(),
+            cancel,
+            timeout,
+        )
+        .await
     {
         // Dropping the session would kill it and run the delete on this async worker.
         session.close().await;
         return Err(e);
-    }
-
-    if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
-        && let Err(e) = session.set_config_option("effort", effort, cancel, timeout).await
-    {
-        tracing::warn!(error = %e, "OpenCode effort option rejected; using default");
     }
 
     Ok((session, created))
@@ -61,7 +74,7 @@ pub async fn connect(
 
 pub async fn list_models(program: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<Vec<String>, TranslateError> {
     let cwd = make_isolated_cwd()?;
-    let (session, created) = connect(program, "", None, cwd.path(), "You are a translation engine.", cancel, timeout).await?;
+    let (session, created) = connect(program, &ApiConfig::default(), cwd.path(), "You are a translation engine.", cancel, timeout).await?;
     models_after_connect(session, created).await
 }
 

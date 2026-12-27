@@ -1,5 +1,5 @@
-//! Translation client: OpenAI-compatible HTTP, long-lived Grok/OpenCode/Codex/Claude Code CLI sessions,
-//! or a built-in ONNX model.
+//! Translation client: OpenAI-compatible HTTP, long-lived ACP CLI sessions,
+//! or a built-in ONNX/GGUF model.
 
 mod builtin;
 mod cache;
@@ -740,6 +740,7 @@ impl TranslateClient {
         }
         let session_changed = self.config.provider != config.provider
             || self.config.cli_path != config.cli_path
+            || self.config.cli_args != config.cli_args
             || self.config.model != config.model
             || self.config.reasoning_effort != config.reasoning_effort
             || self.config.service_tier != config.service_tier
@@ -803,8 +804,8 @@ impl TranslateClient {
         Ok(())
     }
 
-    /// `on_status` reports built-in model download / load phases and the model's thinking (built-in
-    /// or a streamed HTTP reply), then `None` when each ends; CLI providers never call it.
+    /// `on_status` reports built-in model download / load phases and the model's thinking (built-in,
+    /// streamed HTTP, or ACP thought chunks), then `None` when each ends.
     pub async fn complete_cancellable(
         &self,
         conv: &Conversation,
@@ -828,7 +829,7 @@ impl TranslateClient {
         }
         let messages = conv.messages();
         if self.config.provider.is_cli() {
-            let text = self.cli_complete(&messages, cancel, on_text).await?;
+            let text = self.cli_complete(&messages, cancel, on_status, on_text).await?;
             return Ok(Completion {
                 text,
                 replay_items: Vec::new(),
@@ -887,23 +888,21 @@ impl TranslateClient {
         &self,
         messages: &[ChatMessage],
         cancel: &CancellationToken,
+        on_status: &mut impl FnMut(Option<PipelineStatus>),
         on_text: &mut impl FnMut(&str),
     ) -> Result<String, TranslateError> {
         if cancel.is_cancelled() {
             return Err(TranslateError::Cancelled);
         }
-        let timeout = if self.config.request_timeout_secs == 0 {
-            Duration::from_secs(3600)
-        } else {
-            Duration::from_secs(self.config.request_timeout_secs)
-        };
         let epoch = self.cli.epoch.load(Ordering::SeqCst);
         let mut backend = self.cli.backend.lock().await;
         if cancel.is_cancelled() || epoch != self.cli.epoch.load(Ordering::SeqCst) {
             backend.close().await;
             return Err(TranslateError::Cancelled);
         }
-        backend.complete(&self.config, messages, cancel, timeout, epoch, on_text).await
+        backend
+            .complete(&self.config, messages, cancel, epoch, on_status, on_text)
+            .await
     }
 
     pub async fn complete_with_retry_on(
@@ -1084,25 +1083,30 @@ mod tests {
     use std::assert_matches;
 
     use tokio_util::sync::CancellationToken;
-    use translator_core::{ApiConfig, DictionaryPair, ModelProvider, Rect, ServiceTier, TranslationConfig};
+    use translator_core::{ApiConfig, DictionaryPair, ModelProvider, Rect, TranslationConfig};
 
     use super::*;
     use crate::http::{ScriptedHttpServer, completion_from_http_body, extract_responses_completion};
 
     #[test]
-    fn changing_service_tier_resets_cli_session() {
+    fn changing_service_tier_or_cli_args_resets_cli_session() {
         let api = ApiConfig {
-            provider: ModelProvider::CodexCli,
+            provider: ModelProvider::Acp,
             ..ApiConfig::default()
         };
         let mut client = TranslateClient::new(api.clone());
         let initial_epoch = client.cli.epoch.load(Ordering::SeqCst);
 
-        let mut updated = api;
-        updated.service_tier = ServiceTier::Priority;
+        let mut updated = api.clone();
+        updated.service_tier = Some("priority".into());
         client.update_config(updated);
-
         assert_eq!(client.cli.epoch.load(Ordering::SeqCst), initial_epoch + 1);
+
+        let mut updated_args = api;
+        updated_args.service_tier = Some("priority".into());
+        updated_args.cli_args = "--stdio".into();
+        client.update_config(updated_args);
+        assert_eq!(client.cli.epoch.load(Ordering::SeqCst), initial_epoch + 2);
     }
 
     #[test]

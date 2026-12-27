@@ -2,14 +2,16 @@
 
 use std::{path::Path, time::Duration};
 
-use serde_json::Value;
+use agent_client_protocol::v1::schema::{Meta, NewSessionResponse};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
+use translator_core::ApiConfig;
 
 use crate::{
     TranslateError,
     cli::{
+        acp::{AcpConnectOptions, AcpSession, models_after_connect},
         make_isolated_cwd,
-        rpc::{AcpSession, JsonRpcChild, acp_open, models_after_connect},
     },
 };
 
@@ -45,29 +47,47 @@ pub fn spawn_args(model: &str, reasoning_effort: Option<&str>, system: &str) -> 
 
 pub async fn connect(
     program: &Path,
-    model: &str,
-    reasoning_effort: Option<&str>,
+    api: &ApiConfig,
     cwd: &Path,
     system: &str,
     cancel: &CancellationToken,
     timeout: Duration,
-) -> Result<(AcpSession, Value), TranslateError> {
-    let rpc = JsonRpcChild::spawn(program, &spawn_args(model, reasoning_effort, system), cwd, &[], true)?;
-    let session = serde_json::json!({
-        "cwd": cwd.to_string_lossy(),
-        "mcpServers": [],
-        "_meta": {
-            "systemPromptOverride": system,
-            "yoloMode": false
-        }
-    });
-    let (rpc, id, created) = acp_open(rpc, session, AUTH_HINT, cancel, timeout).await?;
-    Ok((AcpSession::new(rpc, id, true, None), created))
+) -> Result<(AcpSession, NewSessionResponse), TranslateError> {
+    let mut meta = Meta::new();
+    meta.insert("systemPromptOverride".into(), json!(system));
+    meta.insert("yoloMode".into(), json!(false));
+
+    let args = spawn_args(&api.model, api.reasoning_effort.as_deref(), system);
+    let (mut session, created) = AcpSession::connect(
+        program,
+        AcpConnectOptions {
+            args: &args,
+            cwd,
+            extra_env: &[],
+            meta: Some(meta),
+            auth_hint: AUTH_HINT,
+            fail_on_tool: true,
+            prepend_system: None,
+            cli_session_delete: None,
+            cancel,
+            idle_timeout: timeout,
+        },
+    )
+    .await?;
+    let opts = created.config_options.as_deref().unwrap_or(&[]);
+    if let Err(e) = session
+        .apply_session_options(opts, None, None, api.service_tier.as_deref(), cancel, timeout)
+        .await
+    {
+        session.close().await;
+        return Err(e);
+    }
+    Ok((session, created))
 }
 
 pub async fn list_models(program: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<Vec<String>, TranslateError> {
     let cwd = make_isolated_cwd()?;
-    let (session, created) = connect(program, "", None, cwd.path(), "You are a translation engine.", cancel, timeout).await?;
+    let (session, created) = connect(program, &ApiConfig::default(), cwd.path(), "You are a translation engine.", cancel, timeout).await?;
     models_after_connect(session, created).await
 }
 

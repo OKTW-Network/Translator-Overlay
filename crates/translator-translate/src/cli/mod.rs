@@ -1,22 +1,23 @@
-//! Long-lived Grok ACP / OpenCode ACP / Codex app-server / Claude Code stream-json translation sessions.
+//! Long-lived ACP translation sessions (`grok`, `opencode`, `codex-acp`, `claude-agent-acp`, and custom ACP agents).
 
+mod acp;
 mod claude;
 mod codex;
 mod grok;
 mod opencode;
-mod rpc;
 
 use std::{path::PathBuf, time::Duration};
 
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
-use translator_core::{ApiConfig, ModelProvider, ReplyMode, resolve_cli_binary};
+use translator_core::{ApiConfig, ModelProvider, PipelineStatus, ReplyMode, resolve_cli_binary};
 
 use crate::{
     ChatMessage, TranslateError,
-    cli::{claude::ClaudeSession, codex::CodexSession, rpc::AcpSession},
+    cli::acp::{AcpConnectOptions, AcpSession, models_after_connect, split_cli_args},
 };
 
+const ACP_AUTH_HINT: &str = "ACP agent authentication failed.";
 const UNTRUSTED_BEGIN: &str = "---BEGIN_UNTRUSTED_OCR---";
 const UNTRUSTED_END: &str = "---END_UNTRUSTED_OCR---";
 
@@ -46,11 +47,13 @@ pub(crate) fn fence(data: &str) -> String {
 
 fn resolve_program(api: &ApiConfig) -> Result<PathBuf, TranslateError> {
     resolve_cli_binary(api.provider, &api.cli_path).ok_or_else(|| {
-        TranslateError::CliNotFound(if api.cli_path.trim().is_empty() {
-            api.provider.default_bin().to_string()
+        if !api.cli_path.trim().is_empty() {
+            TranslateError::CliNotFound(api.cli_path.clone())
+        } else if api.provider == ModelProvider::Acp {
+            TranslateError::CliNotFound("ACP executable path is empty".into())
         } else {
-            api.cli_path.clone()
-        })
+            TranslateError::CliNotFound(api.provider.default_bin().to_string())
+        }
     })
 }
 
@@ -61,6 +64,27 @@ pub(crate) async fn list_models(api: &ApiConfig, cancel: &CancellationToken, tim
         ModelProvider::OpenCodeCli => opencode::list_models(&program, cancel, timeout).await,
         ModelProvider::CodexCli => codex::list_models(&program, cancel, timeout).await,
         ModelProvider::ClaudeCli => claude::list_models(&program, cancel, timeout).await,
+        ModelProvider::Acp => {
+            let args = split_cli_args(&api.cli_args)?;
+            let cwd = make_isolated_cwd()?;
+            let (session, created) = AcpSession::connect(
+                &program,
+                AcpConnectOptions {
+                    args: &args,
+                    cwd: cwd.path(),
+                    extra_env: &[],
+                    meta: None,
+                    auth_hint: ACP_AUTH_HINT,
+                    fail_on_tool: false,
+                    prepend_system: None,
+                    cli_session_delete: None,
+                    cancel,
+                    idle_timeout: timeout,
+                },
+            )
+            .await?;
+            models_after_connect(session, created).await
+        }
         ModelProvider::OpenaiCompatible | ModelProvider::Builtin => {
             Err(TranslateError::CliProtocol("CLI model list used with a non-CLI provider".into()))
         }
@@ -127,55 +151,8 @@ fn compose_user(bootstrap: Option<&str>, user: &str) -> String {
     }
 }
 
-enum LiveSession {
-    Acp(AcpSession),
-    Codex(CodexSession),
-    Claude(ClaudeSession),
-}
-
-impl LiveSession {
-    async fn prompt(
-        &mut self,
-        user: &str,
-        effort: Option<&str>,
-        cancel: &CancellationToken,
-        timeout: Duration,
-        on_text: &mut impl FnMut(&str),
-    ) -> Result<String, TranslateError> {
-        match self {
-            Self::Acp(s) => s.prompt(user, cancel, timeout, on_text).await,
-            Self::Codex(s) => s.prompt(user, effort, cancel, timeout, on_text).await,
-            Self::Claude(s) => s.prompt(user, cancel, timeout, on_text).await,
-        }
-    }
-
-    async fn cancel_turn(&mut self) {
-        match self {
-            Self::Acp(s) => s.cancel_turn().await,
-            Self::Codex(s) => s.cancel_turn().await,
-            Self::Claude(s) => s.cancel_turn(),
-        }
-    }
-
-    async fn close(&mut self) {
-        match self {
-            Self::Acp(s) => s.close().await,
-            Self::Codex(s) => s.close().await,
-            Self::Claude(s) => s.close().await,
-        }
-    }
-
-    fn kill(&mut self) {
-        match self {
-            Self::Acp(s) => s.kill(),
-            Self::Codex(s) => s.kill(),
-            Self::Claude(s) => s.kill(),
-        }
-    }
-}
-
 pub struct CliBackend {
-    live: Option<LiveSession>,
+    live: Option<AcpSession>,
     mirrored: Vec<ChatMessage>,
     isolated_cwd: Option<TempDir>,
     session_epoch: u64,
@@ -233,10 +210,15 @@ impl CliBackend {
         api: &ApiConfig,
         messages: &[ChatMessage],
         cancel: &CancellationToken,
-        timeout: Duration,
         epoch: u64,
+        on_status: &mut impl FnMut(Option<PipelineStatus>),
         on_text: &mut impl FnMut(&str),
     ) -> Result<String, TranslateError> {
+        let timeout = if api.request_timeout_secs == 0 {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(api.request_timeout_secs)
+        };
         if self.session_epoch != epoch {
             self.close().await;
             self.session_epoch = epoch;
@@ -254,23 +236,22 @@ impl CliBackend {
                 compose_user(bootstrap.as_deref(), &user)
             }
         };
-        self.run_user(api, messages, &composed, cancel, timeout, on_text).await
+        self.run_user(messages, &composed, cancel, timeout, on_status, on_text).await
     }
 
     async fn run_user(
         &mut self,
-        api: &ApiConfig,
         messages: &[ChatMessage],
         composed: &str,
         cancel: &CancellationToken,
         timeout: Duration,
+        on_status: &mut impl FnMut(Option<PipelineStatus>),
         on_text: &mut impl FnMut(&str),
     ) -> Result<String, TranslateError> {
         let Some(live) = self.live.as_mut() else {
             return Err(TranslateError::CliProtocol("CLI session missing".into()));
         };
-        let effort = api.reasoning_effort.as_deref();
-        let result = live.prompt(composed, effort, cancel, timeout, on_text).await;
+        let result = live.prompt(composed, cancel, timeout, on_status, on_text).await;
         if matches!(&result, Err(e) if e.is_cancelled()) {
             live.cancel_turn().await;
         }
@@ -302,19 +283,44 @@ impl CliBackend {
         let program = resolve_program(api)?;
         let system = cli_system_prompt(system, api.reply_mode);
         let live = match api.provider {
-            ModelProvider::GrokCli => {
-                let (session, _) =
-                    grok::connect(&program, &api.model, api.reasoning_effort.as_deref(), &cwd, &system, cancel, timeout).await?;
-                LiveSession::Acp(session)
-            }
-            ModelProvider::OpenCodeCli => {
-                let (session, _) =
-                    opencode::connect(&program, &api.model, api.reasoning_effort.as_deref(), &cwd, &system, cancel, timeout).await?;
-                LiveSession::Acp(session)
-            }
-            ModelProvider::CodexCli => LiveSession::Codex(CodexSession::connect(&program, api, &cwd, &system, cancel, timeout).await?),
-            ModelProvider::ClaudeCli => {
-                LiveSession::Claude(ClaudeSession::connect(&program, &api.model, api.reasoning_effort.as_deref(), &cwd, &system)?)
+            ModelProvider::GrokCli => grok::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
+            ModelProvider::OpenCodeCli => opencode::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
+            ModelProvider::CodexCli => codex::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
+            ModelProvider::ClaudeCli => claude::connect(&program, api, &cwd, &system, cancel, timeout).await?.0,
+            ModelProvider::Acp => {
+                let args = split_cli_args(&api.cli_args)?;
+                let (mut session, created) = AcpSession::connect(
+                    &program,
+                    AcpConnectOptions {
+                        args: &args,
+                        cwd: &cwd,
+                        extra_env: &[],
+                        meta: None,
+                        auth_hint: ACP_AUTH_HINT,
+                        fail_on_tool: false,
+                        prepend_system: Some(system),
+                        cli_session_delete: None,
+                        cancel,
+                        idle_timeout: timeout,
+                    },
+                )
+                .await?;
+                let opts = created.config_options.as_deref().unwrap_or(&[]);
+                if let Err(e) = session
+                    .apply_session_options(
+                        opts,
+                        Some(&api.model),
+                        api.reasoning_effort.as_deref(),
+                        api.service_tier.as_deref(),
+                        cancel,
+                        timeout,
+                    )
+                    .await
+                {
+                    session.close().await;
+                    return Err(e);
+                }
+                session
             }
             ModelProvider::OpenaiCompatible | ModelProvider::Builtin => {
                 return Err(TranslateError::CliProtocol("CLI session used with a non-CLI provider".into()));

@@ -25,7 +25,7 @@ Windows 桌面即時翻譯 Overlay：選取目標視窗 → 擷取畫面 → 以
 - **多種翻譯後端**：
   - **內建模型**（預設）：本機離線執行，支援 GGUF（llama.cpp，Vulkan GPU / CPU）與 ONNX（ONNX Runtime，WebGPU / CPU），亦可載入自訂 GGUF 檔
   - **OpenAI 相容 API**：支援 `/chat/completions` 與 `/responses`，提供串流（模型思考時狀態列顯示「思考中」）、Model 清單自動完成、結構化輸出、推理內容回送、取樣與推理強度參數、逾時與指數退避重試
-  - **本機 CLI**：支援 Grok / OpenCode / Codex（含優先模式）/ Claude Code，沿用本機既有登入
+  - **本機 CLI / ACP**：支援 Grok / OpenCode / Codex（`codex-acp`）/ Claude Code（`claude-agent-acp`）與自訂 ACP 代理，皆透過官方 `agent-client-protocol` SDK 溝通並沿用既有登入；所有非內建提供者皆可選填服務層級（`service_tier`）
 - **回應模式**：可切換**結構化**（單次 JSON 翻譯所有區塊）或**純文字**（逐區塊翻譯，適合不擅長 JSON 的模型）
 - **一致與準確性**：內建工作階段 LFU 翻譯快取（避免重複翻譯同一句）、多輪對話歷史、翻譯對照表（詞彙設定檔）、自訂系統提示風格，以及針對小模型的**重複指令**與**重複翻譯對照**提醒
 - **即時串流與錯誤提醒**：內建模型與 HTTP API 支援串流，譯文邊生成邊更新；翻譯失敗時控制視窗的工作列按鈕會閃爍提示
@@ -60,7 +60,7 @@ Windows 桌面即時翻譯 Overlay：選取目標視窗 → 擷取畫面 → 以
 3. 到 **API** 頁選擇提供者：
    - **內建模型**（預設）：選擇模型與裝置即可，詳見[內建翻譯模型](#內建翻譯模型)
    - **OpenAI-compatible**：填入 `Base URL`、`API 金鑰` 與 `模型`
-   - **Grok CLI** / **OpenCode CLI** / **Codex CLI** / **Claude Code**：呼叫本機 `grok` / `opencode` / `codex` / `claude`，沿用既有登入（Codex 需 `0.154.0` 或更新版本）
+   - **Grok CLI** / **OpenCode CLI** / **Codex CLI** / **Claude Code** / **ACP**：透過 ACP 呼叫本機 `grok` / `opencode` / `codex-acp` / `claude-agent-acp` 或自訂 ACP 代理，沿用既有登入（Codex 需安裝 `@agentclientprotocol/codex-acp`；Claude Code 需安裝 `@agentclientprotocol/claude-agent-acp`）
 4. 按下 **儲存**
 5. 切回 **儀表板** 選擇目標視窗，點選左側導覽底部的 **開始**
 
@@ -203,7 +203,7 @@ crates/
   translator-core        # 設定、路徑、區域設定集、API 設定檔、翻譯對照與共用型別
   translator-ocr         # PP-OCRv6 / PP-OCRv5、模型下載、穩定閘門、過濾與多行合併
   translator-overlay     # 點擊可穿透 Overlay、區域框選與獨立翻譯視窗
-  translator-translate   # 內建模型（GGUF / ONNX）、HTTP、Grok / OpenCode / Codex / Claude CLI、快取
+  translator-translate   # 內建模型（GGUF / ONNX）、HTTP、ACP（Grok / OpenCode / Codex / Claude / 自訂）、快取
   translator-winui       # WinUI 3 bindings（由 winui-bindgen 產生）與啟動
   winui-bindgen          # 重新產生 translator-winui bindings 的工具
 ```

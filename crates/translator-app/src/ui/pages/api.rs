@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use rust_i18n::t;
-use translator_core::{ApiConfig, HttpApi, ModelProvider, OcrDevice, ReplyMode, ServiceTier};
+use translator_core::{ApiConfig, HttpApi, ModelProvider, OcrDevice, ReplyMode};
 use translator_translate::{BUILTIN_MODELS, CUSTOM_ID, find_builtin_model};
 use translator_winui::{
     Border, Flyout, FlyoutPlacementMode, HorizontalAlignment, InfoBar, Interface, Layout, Result, StackPanel, Style, TextWrapping,
@@ -24,7 +24,7 @@ use crate::{
                 ModelSuggestParams, OptionalTextParams, SliderNumberParams, card_model_suggest, card_password, card_slider_number,
                 card_text, card_toggle, optional_number_row, optional_slider_row, optional_text_row, radio,
             },
-            fields::Combo,
+            fields::{Combo, TextField},
             hs, icon_button,
             named::{name_entry_row, named_combo, named_confirm_dialog, named_delete_button},
             row, text,
@@ -39,17 +39,19 @@ fn provider_label(provider: ModelProvider) -> Cow<'static, str> {
         ModelProvider::OpenCodeCli => "OpenCode CLI",
         ModelProvider::CodexCli => "Codex CLI",
         ModelProvider::ClaudeCli => "Claude Code",
+        ModelProvider::Acp => "ACP",
         ModelProvider::Builtin => return t!("api.provider_builtin"),
     })
 }
 
-const PROVIDERS: [ModelProvider; 6] = [
+const PROVIDERS: [ModelProvider; 7] = [
     ModelProvider::Builtin,
     ModelProvider::OpenaiCompatible,
     ModelProvider::GrokCli,
     ModelProvider::OpenCodeCli,
     ModelProvider::CodexCli,
     ModelProvider::ClaudeCli,
+    ModelProvider::Acp,
 ];
 
 fn builtin_section(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<(Card, Border, Border, InfoBar)> {
@@ -310,6 +312,7 @@ pub fn api_page(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<StackPanel> {
             let hint = match api.provider {
                 ModelProvider::OpenCodeCli => t!("api.model_opencode"),
                 ModelProvider::ClaudeCli => t!("api.model_claude"),
+                ModelProvider::Acp => t!("api.model_acp"),
                 ModelProvider::GrokCli | ModelProvider::CodexCli => t!("api.model_cli"),
                 // Built-in hides this card (it has its own model list).
                 ModelProvider::OpenaiCompatible | ModelProvider::Builtin => t!("api.model_http"),
@@ -342,19 +345,31 @@ pub fn api_page(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<StackPanel> {
         },
     )?;
 
-    let priority_card = card_toggle(
+    let cli_path_field = TextField::new("", cx.edit(|ui, v| ui.draft.api.cli_path = v))?;
+    cli_path_field
+        .tb
+        .min_width(200.0)?
+        .width(280.0)?
+        .valign(VerticalAlignment::Center)?;
+    let cli_path_card = settings_card("api-cli-path", &t!("api.cli_path"), Some(&t!("api.cli_path_desc")), &cli_path_field.tb)?;
+    if let Some(desc) = cli_path_card.desc.clone() {
+        let mut shown = Prop::default();
+        b.add(move |ui, _| {
+            let text = if ui.draft.api.provider == ModelProvider::Acp {
+                t!("api.cli_path_acp_desc")
+            } else {
+                t!("api.cli_path_desc")
+            };
+            shown.set(text.into_owned(), |t| desc.SetText(&hs(t)))
+        });
+    }
+    b.add(move |ui, _| cli_path_field.set(&ui.draft.api.cli_path));
+    let cli_args = card_text(
         b,
-        ("api-priority-mode", &t!("api.priority"), Some(&t!("api.priority_desc"))),
-        |ui| ui.draft.api.service_tier == ServiceTier::Priority,
-        cx.edit(|ui, on| ui.draft.api.service_tier = if on { ServiceTier::Priority } else { ServiceTier::Standard }),
-    )?;
-
-    let cli_path = card_text(
-        b,
-        ("api-cli-path", &t!("api.cli_path"), Some(&t!("api.cli_path_desc"))),
-        "",
-        |ui| ui.draft.api.cli_path.clone(),
-        cx.edit(|ui, v| ui.draft.api.cli_path = v),
+        ("api-cli-args", &t!("api.cli_args"), Some(&t!("api.cli_args_desc"))),
+        &t!("api.cli_args_placeholder"),
+        |ui| ui.draft.api.cli_args.clone(),
+        cx.edit(|ui, v| ui.draft.api.cli_args = v),
     )?;
     let base_url = card_text(
         b,
@@ -428,10 +443,10 @@ pub fn api_page(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<StackPanel> {
         // Shown by `builtin_section`, which also checks the model.
         builtin_memory,
         shown_for(b, &http_api_card.root, http)?,
-        shown_for(b, &cli_path, ModelProvider::is_cli)?,
+        shown_for(b, &cli_path_card.root, ModelProvider::is_cli)?,
+        shown_for(b, &cli_args, |p| p == ModelProvider::Acp)?,
         shown_for(b, &base_url, http)?,
         shown_for(b, &key, http)?,
-        shown_for(b, &priority_card, |p| p == ModelProvider::CodexCli)?,
         shown_for(b, &model_card, not_builtin)?,
         shown_for(b, &builtin_model.root, builtin)?,
         shown_for(b, &builtin_device, builtin)?,
@@ -455,6 +470,18 @@ pub fn api_page(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<StackPanel> {
         |ui| (ui.optional.reasoning_str.clone(), ui.optional.reasoning_enabled),
         cx.edit(|ui, v| ui.optional.reasoning_str = v),
         cx.edit(|ui, on| ui.optional.reasoning_enabled = on),
+    )?;
+    let service_tier = optional_text_row(
+        b,
+        OptionalTextParams {
+            key: "api-service-tier",
+            header: t!("api.service_tier"),
+            description: Some(t!("api.service_tier_desc")),
+            placeholder: t!("api.service_tier_placeholder"),
+        },
+        |ui| (ui.optional.service_tier_str.clone(), ui.optional.service_tier_enabled),
+        cx.edit(|ui, v| ui.optional.service_tier_str = v),
+        cx.edit(|ui, on| ui.optional.service_tier_enabled = on),
     )?;
     let sampling_applies = |ui: &UiShared| ui.draft.api.provider.is_http() || ui.draft.api.provider == ModelProvider::Builtin;
     let sampling = column(4.0)?;
@@ -517,6 +544,7 @@ pub fn api_page(b: &mut Binds<UiShared>, cx: &UiCx) -> Result<StackPanel> {
             cx.edit(|ui, on| ui.optional.max_tokens_enabled = on),
         )?,
         reasoning,
+        shown_for(b, &service_tier, not_builtin)?,
     );
 
     let timeout = card_slider_number(

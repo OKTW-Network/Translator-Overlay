@@ -6,10 +6,10 @@ use parking_lot::Mutex;
 use rust_i18n::t;
 use translator_capture::{WindowInfo, list_windows};
 use translator_core::{
-    ApiConfig, ApiProfile, ApiProfileFile, AppConfig, DictionaryPair, HotkeyAction, NormRect, OVERLAY_FONT_PX_DEFAULT, OVERLAY_FONT_PX_MAX,
-    OVERLAY_FONT_PX_MIN, OverlayConfig, PipelineStatus, RegionPreset, RegionPresetFile, UiLanguage, api_profiles_path, config_path,
-    delete_profile, dictionaries_dir, format_argb_hex, is_valid_profile_name, list_dictionary_names_default, load_profile_pairs,
-    parse_argb_hex, region_presets_path, sanitize_pairs, save_profile_pairs,
+    ApiConfig, ApiProfile, ApiProfileFile, AppConfig, DictionaryPair, HotkeyAction, ModelProvider, NormRect, OVERLAY_FONT_PX_DEFAULT,
+    OVERLAY_FONT_PX_MAX, OVERLAY_FONT_PX_MIN, OverlayConfig, PipelineStatus, RegionPreset, RegionPresetFile, UiLanguage,
+    api_profiles_path, config_path, delete_profile, dictionaries_dir, format_argb_hex, is_valid_profile_name,
+    list_dictionary_names_default, load_profile_pairs, parse_argb_hex, region_presets_path, sanitize_pairs, save_profile_pairs,
 };
 
 use crate::{
@@ -466,7 +466,11 @@ pub fn make_shared() -> Arc<Mutex<UiShared>> {
 }
 
 fn model_list_fingerprint(api: &ApiConfig) -> String {
-    format!("{:?}", api.provider)
+    if api.provider.is_cli() {
+        format!("{:?}\0{}\0{}", api.provider, api.cli_path.trim(), api.cli_args.trim())
+    } else {
+        format!("{:?}", api.provider)
+    }
 }
 
 fn start_model_list(ui: &mut UiShared, fp: String, debounce: bool) {
@@ -636,11 +640,13 @@ pub struct OptionalApiState {
     pub top_k_val: f64,
     pub max_tokens_val: f64,
     pub reasoning_str: String,
+    pub service_tier_str: String,
     pub temp_enabled: bool,
     pub top_p_enabled: bool,
     pub top_k_enabled: bool,
     pub max_tokens_enabled: bool,
     pub reasoning_enabled: bool,
+    pub service_tier_enabled: bool,
 }
 
 fn optional_api_state(cfg: &AppConfig) -> OptionalApiState {
@@ -650,12 +656,14 @@ fn optional_api_state(cfg: &AppConfig) -> OptionalApiState {
         top_k_enabled: cfg.api.top_k.is_some(),
         max_tokens_enabled: cfg.api.max_tokens.is_some(),
         reasoning_enabled: cfg.api.reasoning_effort.as_ref().is_some_and(|s| !s.trim().is_empty()),
+        service_tier_enabled: cfg.api.service_tier.as_ref().is_some_and(|s| !s.trim().is_empty()),
         // Always keep a valid number (toggle off = omit on save, not empty field).
         temp_val: f64::from(cfg.api.temperature.unwrap_or(1.0)),
         top_p_val: f64::from(cfg.api.top_p.unwrap_or(0.95)),
         top_k_val: f64::from(cfg.api.top_k.unwrap_or(40)),
         max_tokens_val: f64::from(cfg.api.max_tokens.unwrap_or(2048)),
         reasoning_str: cfg.api.reasoning_effort.clone().unwrap_or_else(|| "medium".into()),
+        service_tier_str: cfg.api.service_tier.clone().unwrap_or_else(|| "priority".into()),
     }
 }
 
@@ -698,6 +706,12 @@ pub fn effective_draft(ui: &UiShared) -> AppConfig {
     cfg.api.reasoning_effort = if o.reasoning_enabled {
         let r = o.reasoning_str.trim();
         if r.is_empty() { None } else { Some(r.to_string()) }
+    } else {
+        None
+    };
+    cfg.api.service_tier = if o.service_tier_enabled && cfg.api.provider != ModelProvider::Builtin {
+        let t = o.service_tier_str.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
     } else {
         None
     };
@@ -798,6 +812,12 @@ pub fn form_validation_error(ui: &UiShared) -> Option<Cow<'static, str>> {
     // Optional numbers always have a value; toggle off = omit. No empty checks.
     if ui.optional.reasoning_enabled && ui.optional.reasoning_str.trim().is_empty() {
         return Some(t!("err.reasoning_empty"));
+    }
+    if ui.draft.api.provider != ModelProvider::Builtin
+        && ui.optional.service_tier_enabled
+        && ui.optional.service_tier_str.trim().is_empty()
+    {
+        return Some(t!("err.service_tier_empty"));
     }
     let (_, slot) = ui
         .color_hex
@@ -969,6 +989,8 @@ mod tests {
         cfg.api.top_k = Some(32);
         cfg.api.max_tokens = Some(1024);
         cfg.api.reasoning_effort = Some("high".into());
+        cfg.api.provider = ModelProvider::OpenaiCompatible;
+        cfg.api.service_tier = Some("priority".into());
         cfg.overlay.font_px = Some(28);
         let (mut ui, _rx) = test_ui_shared(cfg.clone());
 
@@ -981,6 +1003,7 @@ mod tests {
         ui.optional.top_k_val = 9999.0;
         ui.optional.max_tokens_val = 0.0;
         ui.optional.reasoning_str = " low ".into();
+        ui.optional.service_tier_str = " flex ".into();
         ui.overlay_font_val = 999.0;
         let clamped = effective_draft(&ui);
         assert_eq!(clamped.api.temperature, Some(2.0));
@@ -988,17 +1011,27 @@ mod tests {
         assert_eq!(clamped.api.top_k, Some(1000));
         assert_eq!(clamped.api.max_tokens, Some(1));
         assert_eq!(clamped.api.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(clamped.api.service_tier.as_deref(), Some("flex"));
         assert_eq!(clamped.overlay.font_px, Some(OVERLAY_FONT_PX_MAX));
         assert!(draft_differs_from(&ui, &cfg));
 
         ui.overlay_font_val = 1.0;
         assert_eq!(effective_draft(&ui).overlay.font_px, Some(OVERLAY_FONT_PX_MIN));
 
+        // Builtin suppresses service_tier even when toggle stays on.
+        ui.draft.api.provider = ModelProvider::Builtin;
+        assert_eq!(effective_draft(&ui).api.service_tier, None);
+        ui.optional.service_tier_str.clear();
+        assert!(form_validation_error(&ui).is_none());
+        ui.draft.api.provider = ModelProvider::OpenaiCompatible;
+        assert!(form_validation_error(&ui).is_some());
+
         ui.optional.temp_enabled = false;
         ui.optional.top_p_enabled = false;
         ui.optional.top_k_enabled = false;
         ui.optional.max_tokens_enabled = false;
         ui.optional.reasoning_enabled = false;
+        ui.optional.service_tier_enabled = false;
         ui.overlay_font_enabled = false;
         let none = effective_draft(&ui);
         assert_eq!(none.api.temperature, None);
@@ -1006,6 +1039,7 @@ mod tests {
         assert_eq!(none.api.top_k, None);
         assert_eq!(none.api.max_tokens, None);
         assert_eq!(none.api.reasoning_effort, None);
+        assert_eq!(none.api.service_tier, None);
         assert_eq!(none.overlay.font_px, None);
     }
 

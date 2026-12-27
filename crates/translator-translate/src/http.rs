@@ -69,6 +69,8 @@ pub struct ChatCompletionRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
 }
 
@@ -94,6 +96,8 @@ pub struct ResponsesRequestBody<'a> {
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<serde_json::Value>,
 }
@@ -121,6 +125,7 @@ pub fn chat_completion_body<'a>(api: &'a ApiConfig, messages: &'a [ChatMessage],
         top_k: api.top_k,
         max_tokens: api.max_tokens,
         reasoning_effort: api.reasoning_effort.as_deref(),
+        service_tier: api.service_tier.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         response_format: wants_schema(api).then(|| {
             serde_json::json!({
                 "type": "json_schema",
@@ -151,6 +156,7 @@ pub fn responses_request_body<'a>(api: &'a ApiConfig, items: &[ResponseItem], se
             .reasoning_effort
             .as_deref()
             .map(|effort| serde_json::json!({ "effort": effort })),
+        service_tier: api.service_tier.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         text: wants_schema(api).then(|| {
             serde_json::json!({
                 "format": {
@@ -1030,7 +1036,33 @@ mod tests {
         assert!((temp - 0.2).abs() < 1e-5);
         assert_eq!(json["top_k"], 40);
         assert_eq!(json["reasoning_effort"], "medium");
+        assert!(json.get("service_tier").is_none());
         assert!(json.get("top_p").is_none());
+    }
+
+    #[test]
+    fn service_tier_is_forwarded_verbatim_and_omitted_when_unset_or_blank() {
+        let messages = [ChatMessage::user("hi")];
+        let items = [ResponseItem::message("user", "hi")];
+        for blank in [None, Some("   ".to_string())] {
+            let api = ApiConfig {
+                service_tier: blank,
+                ..ApiConfig::default()
+            };
+            let chat = serde_json::to_value(chat_completion_body(&api, &messages, "s")).unwrap();
+            let responses = serde_json::to_value(responses_request_body(&api, &items, "s")).unwrap();
+            assert!(chat.get("service_tier").is_none());
+            assert!(responses.get("service_tier").is_none());
+        }
+
+        let api = ApiConfig {
+            service_tier: Some(" priority ".to_string()),
+            ..ApiConfig::default()
+        };
+        let chat = serde_json::to_value(chat_completion_body(&api, &messages, "s")).unwrap();
+        let responses = serde_json::to_value(responses_request_body(&api, &items, "s")).unwrap();
+        assert_eq!(chat["service_tier"], "priority");
+        assert_eq!(responses["service_tier"], "priority");
     }
 
     #[test]
