@@ -405,26 +405,12 @@ impl AcpSession {
             let init = InitializeRequest::new(ProtocolVersion::V1)
                 .client_info(Implementation::new("translator-overlay", env!("CARGO_PKG_VERSION")))
                 .client_capabilities(ClientCapabilities::default());
-            await_rpc(
-                cx.send_request(init).block_task(),
-                opts.cancel,
-                opts.idle_timeout,
-                &stderr_tail,
-                opts.auth_hint,
-                opts.startup_hint,
-            )
-            .await?;
+            await_rpc(cx.send_request(init).block_task(), opts.cancel, opts.idle_timeout, &stderr_tail, opts.auth_hint, opts.startup_hint)
+                .await?;
 
             let req = NewSessionRequest::new(opts.cwd.to_path_buf()).meta(opts.meta);
-            await_rpc(
-                cx.send_request(req).block_task(),
-                opts.cancel,
-                opts.idle_timeout,
-                &stderr_tail,
-                opts.auth_hint,
-                opts.startup_hint,
-            )
-            .await
+            await_rpc(cx.send_request(req).block_task(), opts.cancel, opts.idle_timeout, &stderr_tail, opts.auth_hint, opts.startup_hint)
+                .await
         }
         .await;
 
@@ -893,9 +879,9 @@ fn best_effort_cli_session_delete(program: &Path, cwd: &Path, session_id: &str) 
 #[cfg(test)]
 mod tests {
     use agent_client_protocol::v1::schema::{
-        CloseSessionResponse, ContentChunk, InitializeResponse, PermissionOption, PermissionOptionId, PromptResponse,
-        SessionConfigBoolean, SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption, SetSessionConfigOptionResponse,
-        ToolCall, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        CloseSessionResponse, ContentChunk, InitializeResponse, PermissionOption, PermissionOptionId, PromptResponse, SessionConfigBoolean,
+        SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption, SetSessionConfigOptionResponse, ToolCall, ToolCallId,
+        ToolCallUpdate, ToolCallUpdateFields,
     };
     use serde_json::json;
 
@@ -1114,14 +1100,19 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut opts = test_opts(&cancel);
         opts.prepend_system = Some("SYS".into());
-        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), opts).await.unwrap();
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), opts)
+            .await
+            .unwrap();
 
         let mut statuses = Vec::new();
         let out1 = session
             .prompt("turn1", &cancel, Duration::from_secs(2), &mut |st| statuses.push(st), &mut |_| {})
             .await
             .unwrap();
-        let out2 = session.prompt("turn2", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap();
+        let out2 = session
+            .prompt("turn2", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap();
         session.close().await;
 
         assert_eq!(out1, "final text");
@@ -1169,18 +1160,29 @@ mod tests {
             );
 
         let cancel = CancellationToken::new();
-        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel)).await.unwrap();
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel))
+            .await
+            .unwrap();
 
-        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        let err = session
+            .prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap_err();
         assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("MaxTokens")));
 
         *stop_case.lock() = StopReason::Refusal;
-        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        let err = session
+            .prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap_err();
         assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("Refusal")));
 
         *stop_case.lock() = StopReason::EndTurn;
         *emit_tool.lock() = true;
-        let err = session.prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        let err = session
+            .prompt("x", &cancel, Duration::from_secs(2), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap_err();
         assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("tool")));
 
         session.close().await;
@@ -1217,19 +1219,27 @@ mod tests {
             );
 
         let cancel = CancellationToken::new();
-        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel)).await.unwrap();
+        let (mut session, _) = AcpSession::connect_transport(agent, None, StderrTail::default(), test_opts(&cancel))
+            .await
+            .unwrap();
 
         let trigger = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
             trigger.cancel();
         });
-        let err = session.prompt("slow", &cancel, Duration::from_secs(5), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        let err = session
+            .prompt("slow", &cancel, Duration::from_secs(5), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap_err();
         assert!(err.is_cancelled());
 
         let cancel2 = CancellationToken::new();
         *mode_auth.lock() = true;
-        let err = session.prompt("auth", &cancel2, Duration::from_secs(2), &mut |_| {}, &mut |_| {}).await.unwrap_err();
+        let err = session
+            .prompt("auth", &cancel2, Duration::from_secs(2), &mut |_| {}, &mut |_| {})
+            .await
+            .unwrap_err();
         assert!(matches!(err, TranslateError::CliProtocol(m) if m.contains("please sign in")));
 
         session.close().await;
@@ -1297,7 +1307,9 @@ mod tests {
 
         let mut ok_opts = test_opts(&cancel);
         ok_opts.required_mode = Some("read-only");
-        let (mut session, _) = AcpSession::connect_transport(make_agent(true), None, StderrTail::default(), ok_opts).await.unwrap();
+        let (mut session, _) = AcpSession::connect_transport(make_agent(true), None, StderrTail::default(), ok_opts)
+            .await
+            .unwrap();
         session.close().await;
     }
 }

@@ -26,7 +26,9 @@ const STARTUP_HINT: &str = "Claude now requires the `claude-agent-acp` adapter p
 const FALLBACK_MODELS: [&str; 4] = ["sonnet", "haiku", "opus", "fable"];
 
 fn disables_thinking(effort: Option<&str>) -> bool {
-    effort.map(str::trim).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "none" | "minimal" | "off"))
+    effort
+        .map(str::trim)
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "none" | "minimal" | "off"))
 }
 
 fn session_meta(system: &str, disable_thinking: bool) -> Meta {
@@ -123,10 +125,14 @@ mod tests {
             translator_core::resolve_cli_binary(translator_core::ModelProvider::ClaudeCli, "").expect("claude-agent-acp installed");
         let cwd = make_isolated_cwd().unwrap();
         let cancel = CancellationToken::new();
-        let (mut session, _) = connect(&program, &ApiConfig::default(), cwd.path(), "Reply with OK only.", &cancel, Duration::from_secs(30))
+        let (mut session, _) =
+            connect(&program, &ApiConfig::default(), cwd.path(), "Reply with OK only.", &cancel, Duration::from_secs(30))
+                .await
+                .unwrap();
+        let reply = session
+            .prompt("ping", &cancel, Duration::from_secs(30), &mut |_| {}, &mut |_| {})
             .await
             .unwrap();
-        let reply = session.prompt("ping", &cancel, Duration::from_secs(30), &mut |_| {}, &mut |_| {}).await.unwrap();
         session.close().await;
         assert!(!reply.trim().is_empty());
     }

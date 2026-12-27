@@ -115,8 +115,10 @@ fn configured_mcp_server_names(codex_home: Option<&Path>) -> Result<Vec<String>,
     };
     let table: toml::Table =
         toml::from_str(&raw).map_err(|e| TranslateError::CliProtocol(format!("Cannot verify Codex MCP isolation: {e}")))?;
-    let mut names: Vec<String> =
-        table.get("mcp_servers").and_then(toml::Value::as_table).map_or_default(|s| s.keys().cloned().collect());
+    let mut names: Vec<String> = table
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .map_or_default(|s| s.keys().cloned().collect());
     names.sort();
     Ok(names)
 }
@@ -235,10 +237,14 @@ mod tests {
         let program = translator_core::resolve_cli_binary(translator_core::ModelProvider::CodexCli, "").expect("codex-acp installed");
         let cwd = make_isolated_cwd().unwrap();
         let cancel = CancellationToken::new();
-        let (mut session, _) = connect(&program, &ApiConfig::default(), cwd.path(), "Reply with OK only.", &cancel, Duration::from_secs(30))
+        let (mut session, _) =
+            connect(&program, &ApiConfig::default(), cwd.path(), "Reply with OK only.", &cancel, Duration::from_secs(30))
+                .await
+                .unwrap();
+        let reply = session
+            .prompt("ping", &cancel, Duration::from_secs(30), &mut |_| {}, &mut |_| {})
             .await
             .unwrap();
-        let reply = session.prompt("ping", &cancel, Duration::from_secs(30), &mut |_| {}, &mut |_| {}).await.unwrap();
         session.close().await;
         assert!(!reply.trim().is_empty());
     }
