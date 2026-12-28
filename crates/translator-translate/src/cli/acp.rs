@@ -1203,12 +1203,15 @@ mod tests {
                 on_receive_request!(),
             )
             .on_receive_request(
-                async move |_req: PromptRequest, responder, _cx| {
+                async move |_req: PromptRequest, responder, cx| {
                     if *auth_ref.lock() {
                         responder.respond_with_error(Error::auth_required())
                     } else {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        // Handlers block the dispatch loop; sleeping inline would stall the next prompt.
+                        cx.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        })
                     }
                 },
                 on_receive_request!(),
